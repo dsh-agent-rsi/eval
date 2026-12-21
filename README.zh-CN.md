@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg">
+  <img alt="DSH Eval — 声明式评测配置、硬门禁与盲测 Pairwise 裁决引擎" src="./assets/banner-light.svg">
+</picture>
+
 <div align="center">
   <p>
     <a href="README.md">English</a> |

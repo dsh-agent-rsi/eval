@@ -15,6 +15,7 @@
     "diff.mjs",
     "evaluators.mjs",
     "compare.mjs",
+    "assets/",
     "README.zh-CN.md",
     "PROTOCOL.md",
     "PROTOCOL.zh-CN.md"

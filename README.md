@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg">
+  <img alt="DSH Eval — Declarative specs, hard gates & blind pairwise verdicts" src="./assets/banner-light.svg">
+</picture>
+
 <div align="center">
   <p>
     <strong>English</strong> |
