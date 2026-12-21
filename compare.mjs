@@ -113,7 +113,7 @@ function sanitizeDiffForBlind(diff) {
   }
 }
 
-function toBlindCandidate(rec, exposeFields = []) {
+function toBlindCandidate(rec, { exposeFields = [], exposeEvaluatorExplain = false } = {}) {
   const candidate = {
     finalText: typeof rec.result?.finalText === 'string' ? rec.result.finalText : '',
     status: rec.result?.status ?? null,
@@ -122,7 +122,9 @@ function toBlindCandidate(rec, exposeFields = []) {
       id: e.id,
       type: e.type,
       required: e.required,
-      verdict: e.verdict
+      verdict: exposeEvaluatorExplain
+        ? e.verdict
+        : { status: e.verdict.status, score: e.verdict.score }
     }))
   }
   if (exposeFields.length > 0) {
@@ -144,7 +146,31 @@ function mapRawWinner(rawWinner, slotA, slotB) {
 
 function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
   const started = Date.now()
-  const exposeFields = specItem.expose_fields ?? []
+  if (specItem.run_if_status) {
+    const baselineStatus = baseline.result?.status ?? null
+    const treatmentStatus = treatment.result?.status ?? null
+    const baseOk = baselineStatus !== null && specItem.run_if_status.includes(baselineStatus)
+    const treatOk = treatmentStatus !== null && specItem.run_if_status.includes(treatmentStatus)
+    if (!baseOk || !treatOk) {
+      return {
+        id: specItem.id,
+        type: specItem.type,
+        scope: 'pairwise',
+        required: specItem.required,
+        durationMs: Date.now() - started,
+        verdict: {
+          status: 'skipped',
+          score: null,
+          explain: `Skipped because baseline status ${JSON.stringify(baselineStatus)} or treatment status ${JSON.stringify(treatmentStatus)} is not in [${specItem.run_if_status.join(', ')}].`
+        },
+        evidence: { baselineStatus, treatmentStatus, runIfStatus: specItem.run_if_status }
+      }
+    }
+  }
+  const blindOpts = {
+    exposeFields: specItem.expose_fields ?? [],
+    exposeEvaluatorExplain: Boolean(specItem.expose_evaluator_explain)
+  }
   const basePayload = {
     schemaVersion: 1,
     scope: 'pairwise',
@@ -155,8 +181,8 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
 
   const forward = runExternalEvaluator(specItem, {
     ...basePayload,
-    candidateA: toBlindCandidate(baseline, exposeFields),
-    candidateB: toBlindCandidate(treatment, exposeFields)
+    candidateA: toBlindCandidate(baseline, blindOpts),
+    candidateB: toBlindCandidate(treatment, blindOpts)
   }, { specDir: loadedSpec.specDir })
 
   if (forward.verdict.status === 'error') {
@@ -191,8 +217,8 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
 
   const reversed = runExternalEvaluator(specItem, {
     ...basePayload,
-    candidateA: toBlindCandidate(treatment, exposeFields),
-    candidateB: toBlindCandidate(baseline, exposeFields)
+    candidateA: toBlindCandidate(treatment, blindOpts),
+    candidateB: toBlindCandidate(baseline, blindOpts)
   }, { specDir: loadedSpec.specDir })
 
   if (reversed.verdict.status === 'error') {
@@ -346,15 +372,13 @@ export function compareArms(comparisonInput, loadedSpec) {
     }
   })
 
-  const allArmStatuses = armRecords.map(r => r.evaluation.verdict.status)
-  const pairwiseStatuses = comparisons.flatMap(c => (c.pairwise ?? []).map(p => p.verdict.status))
   const admissionStatuses = comparisons.map(c => c.admissionVerdict.status)
 
   let verdictStatus
   let explain
-  if (allArmStatuses.includes('error') || pairwiseStatuses.includes('error') || admissionStatuses.includes('error')) {
+  if (baseRec.evaluation.verdict.status === 'error' || admissionStatuses.includes('error')) {
     verdictStatus = 'error'
-    explain = 'One or more arms or pairwise checks errored.'
+    explain = 'One or more required gates or evaluators errored.'
   } else if (admissionStatuses.includes('pass')) {
     verdictStatus = 'pass'
     const admitted = comparisons.filter(c => c.admissionVerdict.status === 'pass').map(c => c.name)

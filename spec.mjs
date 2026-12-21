@@ -19,7 +19,7 @@ const COMMAND_KEYS = new Set([
   'stdout_contains', 'stdout_matches'
 ])
 const EXTERNAL_KEYS = new Set([
-  ...COMMON_KEYS, 'command', 'timeout_ms', 'scope', 'swap_order', 'min_score', 'expose_fields', 'config', 'env'
+  ...COMMON_KEYS, 'command', 'timeout_ms', 'scope', 'swap_order', 'min_score', 'expose_fields', 'expose_evaluator_explain', 'config', 'env'
 ])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
@@ -279,6 +279,11 @@ function validateEvaluator(raw, index) {
         throw new Error(`Invalid ${label}.expose_fields path: ${field}`)
     }
   }
+  const exposeEvaluatorExplain = raw.expose_evaluator_explain ?? false
+  if (typeof exposeEvaluatorExplain !== 'boolean')
+    throw new Error(`Invalid ${label}.expose_evaluator_explain: expected boolean`)
+  if (exposeEvaluatorExplain && scope !== 'pairwise')
+    throw new Error(`Invalid ${label}.expose_evaluator_explain: only valid when scope is "pairwise"`)
   const config = raw.config ?? {}
   if (!isPlainObject(config))
     throw new Error(`Invalid ${label}.config: expected plain object`)
@@ -290,6 +295,7 @@ function validateEvaluator(raw, index) {
     swap_order: swapOrder,
     ...(minScore !== undefined && { min_score: minScore }),
     ...(exposeFields !== undefined && { expose_fields: exposeFields }),
+    ...(exposeEvaluatorExplain && { expose_evaluator_explain: true }),
     config,
     ...(raw.env !== undefined && { env: assertEnv(raw.env, `${label}.env`) })
   }

@@ -132,6 +132,15 @@ test('spec validation enforces schema, uniqueness, regex, and overlay rules', ()
     version: 1,
     evaluators: [{ id: 'ext', type: 'external', scope: 'pairwise', command: 'node x.mjs', expose_fields: ['__proto__.x'] }]
   }), /expose_fields path/)
+  // Reject expose_evaluator_explain on single scope or non-boolean value
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', command: 'node x.mjs', expose_evaluator_explain: true }]
+  }), /pairwise/)
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', scope: 'pairwise', command: 'node x.mjs', expose_evaluator_explain: 'yes' }]
+  }), /boolean/)
   // Reject prototype path segments
   assert.throws(() => validateSpec({
     version: 1,
@@ -421,8 +430,8 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
       const leaked = Object.hasOwn(req, 'baseline') ||
         Object.hasOwn(req, 'treatment') ||
         forbiddenKeys.some(k => Object.hasOwn(req.candidateA, k) || Object.hasOwn(req.candidateB, k)) ||
-        req.candidateA.evaluators.some(e => Object.hasOwn(e, 'evidence')) ||
-        req.candidateB.evaluators.some(e => Object.hasOwn(e, 'evidence'))
+        req.candidateA.evaluators.some(e => Object.hasOwn(e, 'evidence') || Object.hasOwn(e.verdict, 'explain')) ||
+        req.candidateB.evaluators.some(e => Object.hasOwn(e, 'evidence') || Object.hasOwn(e.verdict, 'explain'))
       if (leaked) {
         console.log(JSON.stringify({ status: 'error', explain: 'identity leaked into blind pairwise payload' }))
         process.exit(0)
@@ -834,4 +843,128 @@ test('regression: Pareto returns incomparable when dimensions are missing and ex
     comparison: { baseline: 'nonexistent' }
   }, spec), /Baseline arm "nonexistent" not found/)
 })
+
+test('regression: pairwise run_if_status, blind verdict.explain stripping, and advisory pairwise errors', () => {
+  withTempDir(dir => {
+    // 1. Pairwise run_if_status skips without invoking external executable
+    const marker = join(dir, 'called.txt')
+    const skipJudge = join(dir, 'skip-judge.mjs')
+    writeFileSync(skipJudge, `
+      import { writeFileSync } from 'node:fs'
+      writeFileSync(${JSON.stringify(marker)}, '1', 'utf8')
+      console.log(JSON.stringify({ status: 'pass', winner: 'B', explain: 'should not run' }))
+    `, 'utf8')
+
+    const skipSpec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'judge', type: 'external', scope: 'pairwise', required: true, run_if_status: ['aborted'], command: [process.execPath, skipJudge] }
+      ]
+    })
+    const skipOut = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed' },
+        { name: 'writer', status: 'completed' }
+      ]
+    }, skipSpec)
+    assert.equal(existsSync(marker), false)
+    assert.equal(skipOut.comparisons[0].pairwise[0].verdict.status, 'skipped')
+    assert.equal(skipOut.comparisons[0].admissionVerdict.status, 'inconclusive')
+    assert.equal(skipOut.verdict.status, 'inconclusive')
+
+    // Also skip when only one arm matches run_if_status
+    const oneMatchSpec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'judge', type: 'external', scope: 'pairwise', required: true, run_if_status: ['completed'], command: [process.execPath, skipJudge] }
+      ]
+    })
+    const oneMatchOut = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed' },
+        { name: 'writer', status: 'step_limit' }
+      ]
+    }, oneMatchSpec)
+    assert.equal(existsSync(marker), false)
+    assert.equal(oneMatchOut.comparisons[0].pairwise[0].verdict.status, 'skipped')
+
+    // 2. Blind verdict.explain stripped by default, exposed only when expose_evaluator_explain: true
+    const explainSpy = join(dir, 'explain-spy.mjs')
+    writeFileSync(explainSpy, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      console.log(JSON.stringify({
+        status: 'pass',
+        winner: 'tie',
+        explain: 'inspected',
+        evidence: {
+          aExplains: req.candidateA.evaluators.map(e => e.verdict.explain ?? null),
+          bExplains: req.candidateB.evaluators.map(e => e.verdict.explain ?? null),
+          aHasExplainKey: req.candidateA.evaluators.some(e => Object.hasOwn(e.verdict, 'explain'))
+        }
+      }))
+    `, 'utf8')
+
+    const blindExplainSpec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'st', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'nm', type: 'metric', field: 'name', in: ['baseline', 'writer'], required: false },
+        { id: 'pw-default', type: 'external', scope: 'pairwise', command: [process.execPath, explainSpy] },
+        { id: 'pw-expose', type: 'external', scope: 'pairwise', expose_evaluator_explain: true, command: [process.execPath, explainSpy] }
+      ]
+    })
+    const explainOut = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed' },
+        { name: 'writer', status: 'completed' }
+      ]
+    }, blindExplainSpec)
+    const pwDefault = explainOut.comparisons[0].pairwise.find(p => p.id === 'pw-default')
+    const pwExpose = explainOut.comparisons[0].pairwise.find(p => p.id === 'pw-expose')
+    assert.equal(pwDefault.evidence.aHasExplainKey, false)
+    assert.deepEqual(pwDefault.evidence.aExplains, [null, null])
+    assert.equal(pwExpose.evidence.aHasExplainKey, true)
+    assert.match(pwExpose.evidence.aExplains[1], /baseline/)
+    assert.match(pwExpose.evidence.bExplains[1], /writer/)
+
+    // 3. Advisory pairwise error does not turn top-level verdict into error; required pairwise error does
+    const crashJudge = join(dir, 'crash-judge.mjs')
+    writeFileSync(crashJudge, 'process.exit(1)', 'utf8')
+    const advSpec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'st', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'pw-adv', type: 'external', scope: 'pairwise', required: false, command: [process.execPath, crashJudge] }
+      ]
+    })
+    const advOut = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed' },
+        { name: 'writer', status: 'completed' }
+      ]
+    }, advSpec)
+    assert.equal(advOut.comparisons[0].pairwiseVerdict.status, 'error')
+    assert.equal(advOut.comparisons[0].admissionVerdict.status, 'pass')
+    assert.equal(advOut.verdict.status, 'pass')
+    assert.match(advOut.comparisons[0].admissionVerdict.explain, /pw-adv/)
+
+    const reqSpec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'st', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'pw-req', type: 'external', scope: 'pairwise', required: true, command: [process.execPath, crashJudge] }
+      ]
+    })
+    const reqOut = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed' },
+        { name: 'writer', status: 'completed' }
+      ]
+    }, reqSpec)
+    assert.equal(reqOut.comparisons[0].admissionVerdict.status, 'error')
+    assert.equal(reqOut.verdict.status, 'error')
+  })
+})
+
 
