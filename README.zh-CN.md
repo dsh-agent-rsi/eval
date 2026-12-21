@@ -1,0 +1,113 @@
+<div align="center">
+  <p>
+    <a href="README.md">English</a> |
+    <strong>简体中文</strong> |
+    <a href="PROTOCOL.zh-CN.md">JSON 协议 (v1)</a>
+  </p>
+  <p>
+    <a href="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml"><img src="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI 状态"></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js 22+"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/dsh-agent-rsi/eval" alt="MIT 许可"></a>
+  </p>
+</div>
+
+# DSH Eval
+
+用声明式 YAML/JSON 评测配置与统一的 `verdict` 结构，对 [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) 的运行结果进行评测与多臂对比。
+
+Replay 回答「Agent 做了什么、花了多少资源」，Eval 回答「修改之后是否真的做得更好」——并且默认不强行揉出一个综合总分，保留各维度的原始结果与帕累托关系。
+
+> 内置评测器（`metric`、`diff`、`command`）完全确定性且零模型 SDK 依赖；轨迹检查、LLM-as-Judge、Pairwise 对比通过标准的 `external` stdin/stdout JSON 协议无侵入扩展。
+
+## 安装
+
+需要 Node.js 22+（仅在结果缺少 `workspaceDiff` 且需现场计算 Git diff 时依赖 Git）。
+
+```bash
+npm install -g @dsh-agent-rsi/eval
+dsh-eval --help
+```
+
+也可以从源码目录直接运行：
+
+```bash
+npm install
+node cli.mjs --help
+```
+
+## 快速开始
+
+创建 `evaluation.yaml`：
+
+```yaml
+version: 1
+task: fix-login-bug
+
+evaluators:
+  - id: unit-tests
+    type: command
+    command: pytest tests/
+    expected_exit_code: 0
+    isolate: true
+    required: true
+
+  - id: no-test-modification
+    type: diff
+    forbidden_paths:
+      - tests/**
+    required: true
+
+  - id: token-budget
+    type: metric
+    field: usage.outputTokens
+    max: 20000
+```
+
+校验配置、评测单次 `dsh-replay run` 或对比 `dsh-replay compare` 结果：
+
+```bash
+dsh-eval validate --spec evaluation.yaml
+dsh-eval evaluate --result replay-run.json --spec evaluation.yaml
+dsh-eval compare --result comparison.json --spec evaluation.yaml
+
+# 也可以直接与 dsh-replay 管道串联：
+dsh-replay compare --id "$ID" --event "$CUT" --inject "Answer concisely." \
+  | dsh-eval compare --result - --spec evaluation.yaml
+```
+
+## Verdict 统一结构
+
+顶层结论与单个评测器复用相同的 `verdict` 对象：
+
+```json
+{
+  "status": "pass",
+  "score": null,
+  "explain": "All 2 required gates passed."
+}
+```
+
+- `status`：`pass` | `fail` | `inconclusive` | `error`（单个评测器还可能返回 `skipped`）。
+- `score`：默认 `null`（如需要可配置 `score_from: <id>` 透传指定评测器的分数）。
+- `explain`：一句话摘要，方便人类和下游 RSI 优化器直接消费。
+
+## 内置与扩展评测器
+
+| 类型 | 用途 |
+| --- | --- |
+| `metric` | 对数值、相等性、集合或字符串字段做断言（如 `status`、`usage.outputTokens`）。缺失或 `null` 数值返回 `inconclusive`，绝不当作 `0`。 |
+| `diff` | 校验 `forbidden_paths`、`allowed_paths`、`required_paths`、`max_files`、`require_changes`。优先消费 `workspaceDiff`，否则执行隔离 Git diff（可捕获已提交改动）。 |
+| `command` | 运行测试或校验脚本，支持超时、退出码、stdout 断言、可选 `isolate: true` 隔离副本及 `overlay` 注入不可篡改的隐藏测试。 |
+| `external` | 通过 stdin/stdout JSON（含 `specDir` 与 `workspaceDiff.patch`）调用任意外部可执行程序，实现 `trajectory`、LLM-as-Judge（支持 `min_score`）或盲测 `pairwise` 对比（中性 `candidateA`/`candidateB` 槽位与 `swap_order: true` 去位置偏置）。 |
+
+完整协议见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)（英文版：[PROTOCOL.md](PROTOCOL.md)）。
+
+## 本地测试
+
+```bash
+npm test
+```
+
+## 许可
+
+[MIT](./LICENSE)

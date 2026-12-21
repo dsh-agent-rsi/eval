@@ -1,0 +1,113 @@
+<div align="center">
+  <p>
+    <strong>English</strong> |
+    <a href="README.zh-CN.md">简体中文</a> |
+    <a href="PROTOCOL.md">JSON Protocol (v1)</a>
+  </p>
+  <p>
+    <a href="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml"><img src="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js 22+"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/github/license/dsh-agent-rsi/eval" alt="MIT License"></a>
+  </p>
+</div>
+
+# DSH Eval
+
+Evaluate and compare [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) results with declarative YAML/JSON specs and structured, uniform verdicts.
+
+Replay tells you *what* an agent did and *how much* it cost. Eval tells you whether the change actually *worked* — without forcing an arbitrary composite score across quality, cost, and latency.
+
+> Built-in evaluators (`metric`, `diff`, `command`) are deterministic and carry no model SDK dependencies. Extend with trajectory checks, LLM-as-judge, or pairwise preference checks via the `external` stdin/stdout JSON contract.
+
+## Install
+
+Requires Node.js 22+ (and Git only when computing workspace diffs without a precomputed `workspaceDiff`).
+
+```bash
+npm install -g @dsh-agent-rsi/eval
+dsh-eval --help
+```
+
+Or run from a local checkout:
+
+```bash
+npm install
+node cli.mjs --help
+```
+
+## Quick start
+
+Create an `evaluation.yaml`:
+
+```yaml
+version: 1
+task: fix-login-bug
+
+evaluators:
+  - id: unit-tests
+    type: command
+    command: pytest tests/
+    expected_exit_code: 0
+    isolate: true
+    required: true
+
+  - id: no-test-modification
+    type: diff
+    forbidden_paths:
+      - tests/**
+    required: true
+
+  - id: token-budget
+    type: metric
+    field: usage.outputTokens
+    max: 20000
+```
+
+Validate the spec, evaluate a single `dsh-replay run`, or compare arms from `dsh-replay compare`:
+
+```bash
+dsh-eval validate --spec evaluation.yaml
+dsh-eval evaluate --result replay-run.json --spec evaluation.yaml
+dsh-eval compare --result comparison.json --spec evaluation.yaml
+
+# Or pipe directly from dsh-replay:
+dsh-replay compare --id "$ID" --event "$CUT" --inject "Answer concisely." \
+  | dsh-eval compare --result - --spec evaluation.yaml
+```
+
+## Verdict format
+
+Both top-level results and individual evaluators return the same `verdict` object:
+
+```json
+{
+  "status": "pass",
+  "score": null,
+  "explain": "All 2 required gates passed."
+}
+```
+
+- `status`: `pass` | `fail` | `inconclusive` | `error` (individual evaluators may also return `skipped`).
+- `score`: `null` by default (opt in to surfacing a specific evaluator's score via `score_from: <id>`).
+- `explain`: concise single-sentence summary for humans and downstream RSI loops.
+
+## Built-in & external evaluators
+
+| Type | Purpose |
+| --- | --- |
+| `metric` | Assert on numeric, equality, set, or string fields (e.g. `status`, `usage.outputTokens`). Missing/`null` numeric fields return `inconclusive`, never `0`. |
+| `diff` | Enforce `forbidden_paths`, `allowed_paths`, `required_paths`, `max_files`, or `require_changes`. Consumes `workspaceDiff` or computes an isolated Git diff (catching committed edits too). |
+| `command` | Run tests or checks with timeout, exit code, stdout assertions, optional `isolate: true` temp copy, and `overlay` to inject tamper-proof hidden tests. |
+| `external` | Call any executable via JSON on stdin/stdout (with `specDir` and `workspaceDiff.patch`) for `trajectory`, LLM-as-judge (`min_score`), or blind `pairwise` checks (`candidateA`/`candidateB`, optional `swap_order: true`). |
+
+See the full [JSON v1 & spec contract](PROTOCOL.md) (or [中文协议](PROTOCOL.zh-CN.md)).
+
+## Test from source
+
+```bash
+npm test
+```
+
+## License
+
+[MIT](./LICENSE)

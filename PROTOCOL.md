@@ -1,0 +1,208 @@
+# Eval CLI · JSON v1
+
+[简体中文](PROTOCOL.zh-CN.md) · [README](README.md)
+
+Pass one UTF-8 JSON object to `dsh-eval --json` (or `dsh-rsi-eval --json`) on stdin. The Node CLI writes one JSON object on stdout. On invalid input or invocation failure, the CLI exits nonzero (`1`) and writes `{"schemaVersion":1,"error":{"message":"..."}}` to stdout.
+
+```bash
+printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"}\n' | dsh-eval --json
+```
+
+## CLI Actions
+
+| action | Required fields | Notes |
+| --- | --- | --- |
+| `validate` | `spec` | Validates an evaluation spec (YAML or JSON) without executing evaluators |
+| `evaluate` | `result`, `spec` | Evaluates one replay `run` result against all single-scope evaluators |
+| `compare` | `result`, `spec` | Evaluates every arm in a replay `compare` result, computes deltas/Pareto, and runs pairwise evaluators |
+
+- CLI flags:
+  - `dsh-eval validate --spec <FILE>`
+  - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE>`
+  - `dsh-eval compare --result (<FILE> | -) --spec <FILE>`
+  - `dsh-eval --json` (reads one JSON request from stdin; `result` and `spec` may be file paths or inline objects)
+  - `dsh-eval --version` / `-v`
+  - `dsh-eval --help` / `-h`
+- `--result -` reads the result JSON from stdin.
+
+## Spec Schema (v1)
+
+Specs are UTF-8 YAML or JSON objects. Unknown keys are rejected.
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `version` | yes | Must be `1` |
+| `task` | no | Task identifier string |
+| `description` | no | Free-form spec description |
+| `score_from` | no | Evaluator `id` whose finite numeric `verdict.score` populates the top-level `verdict.score` |
+| `evaluators` | yes | Non-empty array of evaluator definitions |
+
+### Common evaluator fields
+
+- `id` (required, unique): `/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`
+- `type` (required): `"metric" | "diff" | "command" | "external"`
+- `required` (optional boolean, default `false`): marks a hard gate
+- `description` (optional string)
+- `run_if_status` (optional non-empty string array): skip evaluator when `result.status` is not listed
+
+### `metric`
+
+Asserts on a dot-path field in `result` (e.g. `status`, `usage.outputTokens`, `toolErrors`). Prototype segments (`__proto__`, `constructor`, `prototype`) are rejected.
+
+- `field` (required)
+- At least one operator:
+  - Numeric: `min` (`>=`), `max` (`<=`), `gt` (`>`), `lt` (`<`). Non-finite, `null`, or missing values return `inconclusive` (never coerced to `0`).
+  - Equality / set: `equals`, `not_equals`, `in` (non-empty array of primitives). Missing paths return `inconclusive`; explicit `null` is compared as `null`.
+  - String: `contains`, `matches` (regex string). Non-string or missing values return `inconclusive`.
+
+### `diff`
+
+Checks touched files (`changedFiles`, `addedFiles`, `deletedFiles`). Prefers `result.workspaceDiff` when present; otherwise computes an isolated Git diff of tracked and non-ignored untracked files in `result.cwd` against `result.snapshot.tree || result.snapshot.commit || "HEAD"` (using `result.store/snapshots.git/objects` as an alternate object dir when available). Returns `inconclusive` if neither is available.
+
+- At least one rule:
+  - `forbidden_paths`: POSIX glob array — no touched file may match
+  - `allowed_paths`: POSIX glob array — every touched file must match at least one
+  - `required_paths`: POSIX glob array — each pattern must match at least one touched file
+  - `max_files`: non-negative integer
+  - `require_changes`: boolean
+
+Glob rules: `**` matches zero or more path segments (`**/x`, `dir/**`), `*` matches within one segment, `?` matches one non-`/` character.
+
+### `command`
+
+Runs a deterministic test or check command.
+
+- `command` (required): non-empty string (run via shell) or non-empty string array (exec directly without shell)
+- `expected_exit_code` (optional integer, default `0`)
+- `timeout_ms` (optional integer `1..3600000`, default `60000`)
+- `cwd` (optional string): defaults to `result.cwd`; `"spec_dir"` resolves to the spec file's directory; other relative paths resolve against `spec_dir`
+- `isolate` (optional boolean, default `false`): copies `cwd` into a temporary directory before executing and deletes it afterward
+- `overlay` (optional array of `{ from, to }`): requires `isolate: true`. Copies `from` (resolved against `spec_dir`) into relative `to` inside the isolated directory (no absolute paths or `..` traversal)
+- `env` (optional object of string values)
+- `stdout_contains` (optional string)
+- `stdout_matches` (optional regex string)
+
+Timeouts and spawn errors produce `status: "error"`. `evidence` includes `stdoutTail` and `stderrTail` (up to the last 4096 UTF-8 bytes each).
+
+### `external`
+
+Delegates evaluation (e.g. trajectory inspection, LLM-as-judge, pairwise preference) to an external executable using a stdin/stdout JSON contract.
+
+- `command` (required): non-empty string or non-empty string array
+- `timeout_ms` (optional integer `1..3600000`, default `120000`)
+- `scope` (optional): `"single"` (default) or `"pairwise"`
+- `swap_order` (optional boolean, default `false`): only valid when `scope: "pairwise"`. Runs `(baseline, treatment)` and `(treatment, baseline)` in neutral `candidateA`/`candidateB` slots; disagreements return `status: "inconclusive"`, `winner: "tie"`.
+- `min_score` (optional finite number): only valid when `scope: "single"`. Allows the executable to omit `status` and enforces `score >= min_score` (`pass`) vs `score < min_score` (`fail`), or `inconclusive` when `score` is `null`. Explicit `"error"`, `"inconclusive"`, or `"skipped"` statuses are preserved.
+- `config` (optional plain object, default `{}`)
+- `env` (optional object of string values)
+
+#### Stdin payload (`single`)
+
+```json
+{
+  "schemaVersion": 1,
+  "scope": "single",
+  "task": "fix-login-bug",
+  "specDir": "/path/to/spec",
+  "evaluator": { "id": "judge", "config": {} },
+  "result": { "...": "replay run result" },
+  "workspaceDiff": {
+    "source": "result",
+    "hasChanges": true,
+    "changedFiles": [],
+    "addedFiles": [],
+    "deletedFiles": [],
+    "stat": "",
+    "patch": "",
+    "patchTruncated": false
+  }
+}
+```
+
+#### Stdin payload (`pairwise`)
+
+Candidates are passed in neutral `candidateA` and `candidateB` slots with `name` and `variant` stripped from `result` to avoid leaking identity during blind judging:
+
+```json
+{
+  "schemaVersion": 1,
+  "scope": "pairwise",
+  "task": "fix-login-bug",
+  "specDir": "/path/to/spec",
+  "evaluator": { "id": "ab-judge", "config": {} },
+  "candidateA": { "result": {}, "workspaceDiff": null, "evaluation": {} },
+  "candidateB": { "result": {}, "workspaceDiff": null, "evaluation": {} }
+}
+```
+
+#### Stdout response
+
+The executable must exit `0` and write one UTF-8 JSON object to stdout:
+
+```json
+{
+  "status": "pass",
+  "score": 0.92,
+  "explain": "Meets all stated requirements without side effects.",
+  "winner": "B",
+  "evidence": {
+    "notes": "...",
+    "judge": {
+      "model": "gpt-4.1",
+      "promptHash": "sha256:...",
+      "usage": { "inputTokens": 800, "outputTokens": 120 },
+      "temperature": 0,
+      "samples": 1
+    }
+  }
+}
+```
+
+- `status` (required unless `min_score` is set): `"pass" | "fail" | "inconclusive" | "error" | "skipped"`
+- `explain` (required): non-empty string
+- `score` (optional): finite number or `null`
+- `winner` (optional, pairwise only): `"A" | "B" | "tie"` (mapped internally to `"baseline" | "treatment" | "tie"`)
+- `evidence` (optional object). For LLM judges, putting metadata under `evidence.judge` (`{ model?, promptHash?, usage?, temperature?, samples? }`) is recommended for cost tracking and reproducibility.
+
+Nonzero exit codes, timeouts, malformed JSON, or invalid fields produce `verdict.status: "error"`.
+
+## Verdict Structure & Aggregation
+
+Both top-level results and individual evaluators use the same object shape:
+
+```json
+{
+  "status": "pass",
+  "score": null,
+  "explain": "All 2 required gates passed."
+}
+```
+
+- Individual evaluator `status`: `"pass" | "fail" | "inconclusive" | "error" | "skipped"`
+- Top-level `status`: `"pass" | "fail" | "inconclusive" | "error"`
+- `score` defaults to `null` (no forced composite score). If `score_from` names an evaluator with a finite numeric `verdict.score`, that value is surfaced.
+- Precedence across `required: true` gates (or across all evaluators when none are marked `required: true`):
+  1. any `error` → `"error"`
+  2. any `fail` → `"fail"`
+  3. any `inconclusive` (or `skipped` gate; or all evaluators `skipped` when no gates exist) → `"inconclusive"`
+  4. otherwise → `"pass"` (appending a brief note when advisory checks failed/errored)
+
+## Responses
+
+### `validate`
+
+Returns `schemaVersion: 1`, `action: "validate"`, `task`, `valid: true`, `evaluatorCount`, `evaluators` (summary list), and `provenance` (`specHash`, `specPath`).
+
+### `evaluate`
+
+Returns `schemaVersion: 1`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
+
+### `compare`
+
+Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when present, otherwise `arms[0]`.
+
+Returns `schemaVersion: 1`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
+
+- `gateChange`: `"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
+- `pareto.relation`: `"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"` computed strictly over evaluated dimensions (`verdict.status`, each evaluator's status and finite numeric score, and `pairwise:<id>` winners). Raw resource metrics remain in `resourceDeltas` without assumed directionality.
+- `resourceDeltas`: numeric diffs (`treatment - baseline`, or `null` if either side is non-finite) for `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `durationMs`, and `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}`.

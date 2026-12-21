@@ -1,0 +1,656 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import {
+  aggregateVerdict,
+  compareArms,
+  evaluateRun,
+  getByPath,
+  loadSpec,
+  matchGlob,
+  resolveWorkspaceDiff,
+  validateSpec
+} from './index.mjs'
+
+const cliPath = fileURLToPath(new URL('./cli.mjs', import.meta.url))
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-eval-test-'))
+  try {
+    return fn(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function initGitRepo(dir, files = {}) {
+  const git = (...args) => execFileSync('git', [
+    '-c', 'core.autocrlf=false',
+    '-c', 'commit.gpgSign=false',
+    ...args
+  ], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@localhost',
+      GIT_COMMITTER_EMAIL: 'test@localhost'
+    }
+  })
+  git('init', '-q')
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel)
+    mkdirSync(join(full, '..'), { recursive: true })
+    writeFileSync(full, content, 'utf8')
+  }
+  git('add', '-A')
+  git('commit', '-q', '-m', 'init')
+  return {
+    git,
+    headTree: git('rev-parse', 'HEAD^{tree}').trim(),
+    headCommit: git('rev-parse', 'HEAD').trim()
+  }
+}
+
+function runCli(args, { input, cwd } = {}) {
+  return spawnSync(process.execPath, [cliPath, ...args], {
+    cwd,
+    input,
+    encoding: 'utf8'
+  })
+}
+
+test('spec validation enforces schema, uniqueness, regex, and overlay rules', () => {
+  const valid = validateSpec({
+    version: 1,
+    task: 'demo',
+    score_from: 'budget',
+    evaluators: [
+      { id: 'budget', type: 'metric', field: 'usage.outputTokens', max: 1000, required: true }
+    ]
+  })
+  assert.equal(valid.version, 1)
+  assert.equal(valid.score_from, 'budget')
+
+  // Reject wrong version
+  assert.throws(() => validateSpec({ version: 2, evaluators: [{ id: 'a', type: 'metric', field: 'x', min: 0 }] }), /version/)
+  // Reject unknown top-level key
+  assert.throws(() => validateSpec({ version: 1, extra: true, evaluators: [{ id: 'a', type: 'metric', field: 'x', min: 0 }] }), /Unknown spec key/)
+  // Reject duplicate IDs
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [
+      { id: 'dup', type: 'metric', field: 'a', min: 1 },
+      { id: 'dup', type: 'metric', field: 'b', min: 1 }
+    ]
+  }), /Duplicate/)
+  // Reject unknown score_from
+  assert.throws(() => validateSpec({
+    version: 1,
+    score_from: 'missing',
+    evaluators: [{ id: 'a', type: 'metric', field: 'x', min: 1 }]
+  }), /score_from/)
+  // Reject invalid regex
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 're', type: 'metric', field: 'finalText', matches: '[unclosed' }]
+  }), /Invalid regex/)
+  // Reject overlay without isolate
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'cmd', type: 'command', command: 'echo ok', overlay: [{ from: 'a', to: 'b' }] }]
+  }), /overlay requires isolate/)
+  // Reject overlay traversal
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'cmd', type: 'command', command: 'echo ok', isolate: true, overlay: [{ from: 'a', to: '../escape' }] }]
+  }), /traversal/)
+  // Reject swap_order on single external evaluator
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', command: 'node x.mjs', swap_order: true }]
+  }), /pairwise/)
+  // Reject min_score on pairwise external evaluator
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', scope: 'pairwise', command: 'node x.mjs', min_score: 0.8 }]
+  }), /single/)
+  // Reject prototype path segments
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'proto', type: 'metric', field: '__proto__.polluted', equals: null }]
+  }), /Invalid field path/)
+  // Reject unknown evaluator key
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'm', type: 'metric', field: 'steps', maxx: 5 }]
+  }), /Unknown evaluator "m" key: maxx/)
+})
+
+test('loadSpec parses YAML and produces deterministic specHash', () => {
+  withTempDir(dir => {
+    const file = join(dir, 'eval.yaml')
+    writeFileSync(file, [
+      'version: 1',
+      'task: t1',
+      'evaluators:',
+      '  - id: ok-status',
+      '    type: metric',
+      '    field: status',
+      '    equals: completed',
+      '    required: true'
+    ].join('\n'), 'utf8')
+    const a = loadSpec(file)
+    const b = loadSpec({
+      evaluators: [{ required: true, equals: 'completed', field: 'status', type: 'metric', id: 'ok-status' }],
+      task: 't1',
+      version: 1
+    })
+    assert.equal(a.specHash, b.specHash)
+    assert.equal(a.specPath, file)
+    assert.equal(b.specPath, null)
+  })
+})
+
+test('matchGlob handles **, *, ?, exact paths, and regex metacharacters', () => {
+  assert.equal(matchGlob('tests/a.js', 'tests/**'), true)
+  assert.equal(matchGlob('tests/sub/b.test.js', 'tests/**'), true)
+  assert.equal(matchGlob('tests-other/a.js', 'tests/**'), false)
+  assert.equal(matchGlob('foo.js', '**/foo.js'), true)
+  assert.equal(matchGlob('a/b/foo.js', '**/foo.js'), true)
+  assert.equal(matchGlob('src/x/y/a.test.js', 'src/**/*.test.js'), true)
+  assert.equal(matchGlob('src/a.test.js', 'src/**/*.test.js'), true)
+  assert.equal(matchGlob('README.md', '*.md'), true)
+  assert.equal(matchGlob('docs/README.md', '*.md'), false)
+  assert.equal(matchGlob('a/b1.txt', 'a/b?.txt'), true)
+  assert.equal(matchGlob('a/b12.txt', 'a/b?.txt'), false)
+  assert.equal(matchGlob('file+1.(v2).ts', 'file+1.(v2).ts'), true)
+  assert.equal(matchGlob('file11.(v2).ts', 'file+1.(v2).ts'), false)
+})
+
+test('getByPath forbids prototype traversal and returns found flags accurately', () => {
+  assert.deepEqual(getByPath({ a: { b: null } }, 'a.b'), { found: true, value: null })
+  assert.deepEqual(getByPath({ a: { b: 0 } }, 'a.b'), { found: true, value: 0 })
+  assert.deepEqual(getByPath({ a: {} }, 'a.b'), { found: false, value: undefined })
+  assert.deepEqual(getByPath({ a: {} }, 'a.__proto__'), { found: false, value: undefined })
+  assert.deepEqual(getByPath({ a: {} }, 'constructor.name'), { found: false, value: undefined })
+})
+
+test('metric evaluator treats null/missing numeric fields as inconclusive, never 0', () => {
+  const loaded = loadSpec({
+    version: 1,
+    evaluators: [
+      { id: 'tokens', type: 'metric', field: 'usage.outputTokens', max: 500, required: true },
+      { id: 'status-ok', type: 'metric', field: 'status', in: ['completed'] },
+      { id: 'text-match', type: 'metric', field: 'finalText', contains: 'fixed', matches: '^fixed\\b' },
+      { id: 'explicit-null', type: 'metric', field: 'error', equals: null },
+      { id: 'non-zero', type: 'metric', field: 'toolErrors', lt: 2, gt: -1, min: 0 }
+    ]
+  })
+
+  const nullRun = evaluateRun({
+    id: 'r1',
+    status: 'completed',
+    toolErrors: 0,
+    error: null,
+    finalText: 'fixed login bug',
+    usage: { outputTokens: null }
+  }, loaded)
+
+  assert.equal(nullRun.verdict.status, 'inconclusive')
+  const byId = Object.fromEntries(nullRun.evaluators.map(e => [e.id, e]))
+  assert.equal(byId.tokens.verdict.status, 'inconclusive')
+  assert.equal(byId.tokens.verdict.score, null)
+  assert.equal(byId['status-ok'].verdict.status, 'pass')
+  assert.equal(byId['text-match'].verdict.status, 'pass')
+  assert.equal(byId['explicit-null'].verdict.status, 'pass')
+  assert.equal(byId['non-zero'].verdict.status, 'pass')
+
+  // Boundary: 500 <= 500 passes, 501 fails
+  const passRun = evaluateRun({ status: 'completed', toolErrors: 0, error: null, finalText: 'fixed it', usage: { outputTokens: 500 } }, loaded)
+  assert.equal(passRun.verdict.status, 'pass')
+  const failRun = evaluateRun({ status: 'completed', toolErrors: 0, error: null, finalText: 'fixed it', usage: { outputTokens: 501 } }, loaded)
+  assert.equal(failRun.verdict.status, 'fail')
+})
+
+test('run_if_status skips evaluator when status does not match', () => {
+  const loaded = loadSpec({
+    version: 1,
+    evaluators: [
+      { id: 'only-complete', type: 'metric', field: 'steps', max: 5, run_if_status: ['completed'], required: true }
+    ]
+  })
+  const out = evaluateRun({ status: 'step_limit', steps: 10 }, loaded)
+  assert.equal(out.evaluators[0].verdict.status, 'skipped')
+  assert.equal(out.verdict.status, 'inconclusive')
+})
+
+test('diff evaluator uses precomputed workspaceDiff and flags forbidden/allowed/required/max_files', () => {
+  const loaded = loadSpec({
+    version: 1,
+    evaluators: [
+      {
+        id: 'constraints',
+        type: 'diff',
+        required: true,
+        forbidden_paths: ['tests/**'],
+        allowed_paths: ['src/**', 'tests/**'],
+        required_paths: ['src/*.js'],
+        max_files: 2,
+        require_changes: true
+      }
+    ]
+  })
+
+  const good = evaluateRun({
+    workspaceDiff: { changedFiles: ['src/app.js'], addedFiles: [], deletedFiles: [] }
+  }, loaded)
+  assert.equal(good.verdict.status, 'pass')
+  assert.equal(good.evaluators[0].evidence.source, 'result')
+
+  const bad = evaluateRun({
+    workspaceDiff: { changedFiles: ['tests/a.js', 'docs/x.md'], addedFiles: ['src/sub/new.js'], deletedFiles: [] }
+  }, loaded)
+  assert.equal(bad.verdict.status, 'fail')
+  const rules = bad.evaluators[0].evidence.violations.map(v => v.rule)
+  assert.ok(rules.includes('forbidden_paths'))
+  assert.ok(rules.includes('allowed_paths'))
+  assert.ok(rules.includes('required_paths'))
+  assert.ok(rules.includes('max_files'))
+
+  // Missing diff returns inconclusive
+  const missing = evaluateRun({ status: 'completed' }, loaded)
+  assert.equal(missing.verdict.status, 'inconclusive')
+})
+
+test('diff evaluator detects committed edits and untracked files via isolated git fallback', () => {
+  withTempDir(dir => {
+    const repo = initGitRepo(dir, { 'src/app.js': 'export const x = 1\n', 'tests/app.test.js': 'ok\n' })
+    // Agent commits an edit to tests/ and adds an untracked file in src/
+    writeFileSync(join(dir, 'tests/app.test.js'), 'tampered\n', 'utf8')
+    repo.git('add', 'tests/app.test.js')
+    repo.git('commit', '-q', '-m', 'agent edit')
+    writeFileSync(join(dir, 'src/new.js'), 'export const y = 2\n', 'utf8')
+
+    const diff = resolveWorkspaceDiff({ cwd: dir, snapshot: { tree: repo.headTree } })
+    assert.equal(diff.source, 'git')
+    assert.deepEqual(diff.changedFiles, ['tests/app.test.js'])
+    assert.deepEqual(diff.addedFiles, ['src/new.js'])
+    assert.deepEqual(diff.deletedFiles, [])
+    assert.match(diff.stat, /tests\/app\.test\.js/)
+    assert.match(diff.patch, /\+tampered/)
+    assert.equal(diff.patchTruncated, false)
+
+    const preDiff = resolveWorkspaceDiff({
+      workspaceDiff: {
+        changedFiles: ['src/app.js'],
+        addedFiles: [],
+        deletedFiles: [],
+        stat: '1 file changed',
+        patch: 'abcdefghij'
+      }
+    }, { maxPatchBytes: 4 })
+    assert.equal(preDiff.source, 'result')
+    assert.equal(preDiff.stat, '1 file changed')
+    assert.equal(preDiff.patch, 'abcd')
+    assert.equal(preDiff.patchTruncated, true)
+
+    const loaded = loadSpec({
+      version: 1,
+      evaluators: [{ id: 'no-tests', type: 'diff', forbidden_paths: ['tests/**'], required: true }]
+    })
+    const out = evaluateRun({ cwd: dir, snapshot: { tree: repo.headTree } }, loaded)
+    assert.equal(out.verdict.status, 'fail')
+    assert.equal(out.evaluators[0].evidence.violations[0].file, 'tests/app.test.js')
+    assert.equal(out.evaluators[0].evidence.patch, undefined)
+  })
+})
+
+test('command evaluator supports isolate + overlay without mutating original cwd, plus stdout checks and timeouts', () => {
+  withTempDir(dir => {
+    const workDir = join(dir, 'work')
+    const specDir = join(dir, 'spec')
+    mkdirSync(workDir)
+    mkdirSync(join(specDir, 'oracle'), { recursive: true })
+    writeFileSync(join(workDir, 'test.mjs'), 'console.log("TAMPERED")\n', 'utf8')
+    writeFileSync(join(specDir, 'oracle', 'test.mjs'), 'import fs from "node:fs"; fs.writeFileSync("dirty.txt","1"); console.log("ORACLE_OK:" + process.env.EVAL_FLAG)\n', 'utf8')
+
+    const specFile = join(specDir, 'eval.yaml')
+    writeFileSync(specFile, JSON.stringify({
+      version: 1,
+      evaluators: [
+        {
+          id: 'oracle-test',
+          type: 'command',
+          command: [process.execPath, 'tests/test.mjs'],
+          isolate: true,
+          overlay: [{ from: 'oracle/test.mjs', to: 'tests/test.mjs' }],
+          env: { EVAL_FLAG: 'YES' },
+          stdout_contains: 'ORACLE_OK:YES',
+          stdout_matches: 'ORACLE_OK:\\w+',
+          required: true
+        },
+        {
+          id: 'timeout-check',
+          type: 'command',
+          command: [process.execPath, '-e', 'setTimeout(() => {}, 5000)'],
+          timeout_ms: 100
+        }
+      ]
+    }), 'utf8')
+
+    const loaded = loadSpec(specFile)
+    const out = evaluateRun({ cwd: workDir }, loaded)
+    // Original workdir must remain untouched
+    assert.equal(existsSync(join(workDir, 'dirty.txt')), false)
+    assert.equal(existsSync(join(workDir, 'tests')), false)
+    assert.equal(readFileSync(join(workDir, 'test.mjs'), 'utf8'), 'console.log("TAMPERED")\n')
+
+    const oracle = out.evaluators.find(e => e.id === 'oracle-test')
+    assert.equal(oracle.verdict.status, 'pass')
+    assert.equal(oracle.evidence.isolated, true)
+
+    const timeout = out.evaluators.find(e => e.id === 'timeout-check')
+    assert.equal(timeout.verdict.status, 'error')
+    assert.equal(timeout.evidence.timedOut, true)
+
+    // Required gate passed even though advisory timeout errored
+    assert.equal(out.verdict.status, 'pass')
+    assert.match(out.verdict.explain, /advisory check did not pass: timeout-check/)
+  })
+})
+
+test('external evaluator passes specDir and workspaceDiff.patch, supports min_score, and runs blind pairwise swap_order checks', () => {
+  withTempDir(dir => {
+    const singleOk = join(dir, 'single-ok.mjs')
+    writeFileSync(singleOk, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      console.log(JSON.stringify({
+        status: req.result.finalText.includes('good') ? 'pass' : 'fail',
+        score: req.result.finalText.includes('good') ? 0.9 : 0.2,
+        explain: 'judge checked finalText',
+        evidence: {
+          task: req.task,
+          hasSpecDir: typeof req.specDir === 'string' && req.specDir.length > 0,
+          patch: req.workspaceDiff?.patch ?? null
+        }
+      }))
+    `, 'utf8')
+
+    const scoreOnly = join(dir, 'score-only.mjs')
+    writeFileSync(scoreOnly, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      if (req.result.mode === 'null') {
+        console.log(JSON.stringify({ score: null, explain: 'no score produced' }))
+      } else if (req.result.mode === 'error') {
+        console.log(JSON.stringify({ status: 'error', score: 0.1, explain: 'judge outage' }))
+      } else if (req.result.mode === 'low-pass') {
+        console.log(JSON.stringify({ status: 'pass', score: 0.5, explain: 'plugin thought ok' }))
+      } else {
+        console.log(JSON.stringify({ score: req.result.score, explain: 'scored only' }))
+      }
+    `, 'utf8')
+
+    const badJson = join(dir, 'bad-json.mjs')
+    writeFileSync(badJson, 'console.log("not json")', 'utf8')
+
+    const consistentPair = join(dir, 'pair-consistent.mjs')
+    writeFileSync(consistentPair, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      const leaked = Object.hasOwn(req.candidateA.result, 'name') ||
+        Object.hasOwn(req.candidateA.result, 'variant') ||
+        Object.hasOwn(req.candidateB.result, 'name') ||
+        Object.hasOwn(req.candidateB.result, 'variant') ||
+        Object.hasOwn(req, 'baseline') ||
+        Object.hasOwn(req, 'treatment')
+      if (leaked) {
+        console.log(JSON.stringify({ status: 'error', explain: 'identity leaked into blind pairwise payload' }))
+        process.exit(0)
+      }
+      const aLen = req.candidateA.result.finalText.length
+      const bLen = req.candidateB.result.finalText.length
+      const winner = aLen < bLen ? 'A' : bLen < aLen ? 'B' : 'tie'
+      console.log(JSON.stringify({
+        status: 'pass',
+        score: 1,
+        winner,
+        explain: 'shorter wins',
+        evidence: {
+          hasSpecDir: typeof req.specDir === 'string' && req.specDir.length > 0,
+          hasPatchA: typeof req.candidateA.workspaceDiff?.patch === 'string'
+        }
+      }))
+    `, 'utf8')
+
+    const biasedPair = join(dir, 'pair-biased.mjs')
+    writeFileSync(biasedPair, `
+      console.log(JSON.stringify({ status: 'pass', score: 1, winner: 'B', explain: 'always second' }))
+    `, 'utf8')
+
+    const loaded = loadSpec({
+      version: 1,
+      task: 'judge-demo',
+      score_from: 'quality',
+      evaluators: [
+        { id: 'quality', type: 'external', command: [process.execPath, singleOk], required: true },
+        { id: 'scored', type: 'external', command: [process.execPath, scoreOnly], min_score: 0.8 },
+        { id: 'broken', type: 'external', command: [process.execPath, badJson] },
+        { id: 'pair-ok', type: 'external', scope: 'pairwise', swap_order: true, command: [process.execPath, consistentPair] },
+        { id: 'pair-bias', type: 'external', scope: 'pairwise', swap_order: true, command: [process.execPath, biasedPair] }
+      ]
+    })
+
+    const single = evaluateRun({
+      finalText: 'good concise answer',
+      score: 0.85,
+      workspaceDiff: { changedFiles: ['src/a.js'], addedFiles: [], deletedFiles: [], patch: '+fix' }
+    }, loaded)
+    assert.equal(single.verdict.status, 'pass')
+    assert.equal(single.verdict.score, 0.9)
+    const qualityRes = single.evaluators.find(e => e.id === 'quality')
+    assert.equal(qualityRes.evidence.hasSpecDir, true)
+    assert.equal(qualityRes.evidence.patch, '+fix')
+    assert.equal(single.evaluators.find(e => e.id === 'scored').verdict.status, 'pass')
+    assert.equal(single.evaluators.find(e => e.id === 'broken').verdict.status, 'error')
+
+    // min_score edge cases
+    const minSpec = loadSpec({
+      version: 1,
+      evaluators: [{ id: 's', type: 'external', command: [process.execPath, scoreOnly], min_score: 0.8, required: true }]
+    })
+    assert.equal(evaluateRun({ score: 0.8 }, minSpec).verdict.status, 'pass')
+    const lowPass = evaluateRun({ mode: 'low-pass' }, minSpec)
+    assert.equal(lowPass.verdict.status, 'fail')
+    assert.match(lowPass.verdict.explain, /s/)
+    assert.match(lowPass.evaluators[0].verdict.explain, /0\.5 < min_score 0\.8/)
+    assert.equal(evaluateRun({ mode: 'null' }, minSpec).verdict.status, 'inconclusive')
+    assert.equal(evaluateRun({ mode: 'error' }, minSpec).verdict.status, 'error')
+
+    const cmp = compareArms({
+      parent: 'sess-1',
+      arms: [
+        {
+          name: 'baseline',
+          variant: { system: 'base' },
+          status: 'completed',
+          steps: 4,
+          score: 0.85,
+          finalText: 'good very verbose answer here',
+          usage: { outputTokens: 200 },
+          workspaceDiff: { changedFiles: ['a.js'], addedFiles: [], deletedFiles: [], patch: '+base' }
+        },
+        {
+          name: 'concise',
+          variant: { system: 'short' },
+          status: 'completed',
+          steps: 2,
+          score: 0.85,
+          finalText: 'good short',
+          usage: { outputTokens: null },
+          workspaceDiff: { changedFiles: ['a.js'], addedFiles: [], deletedFiles: [], patch: '+short' }
+        }
+      ],
+      comparison: { baseline: 'baseline' }
+    }, loaded)
+
+    assert.equal(cmp.verdict.status, 'pass')
+    assert.equal(cmp.baseline, 'baseline')
+    const delta = cmp.comparisons[0]
+    assert.equal(delta.gateChange, 'maintained_pass')
+    assert.equal(delta.resourceDeltas.steps, -2)
+    assert.equal(delta.resourceDeltas.usage.outputTokens, null)
+    const pairOk = delta.pairwise.find(p => p.id === 'pair-ok')
+    assert.equal(pairOk.verdict.status, 'pass')
+    assert.equal(pairOk.winner, 'treatment')
+    assert.equal(pairOk.evidence.forward.evidence.hasSpecDir, true)
+    assert.equal(pairOk.evidence.forward.evidence.hasPatchA, true)
+    const pairBias = delta.pairwise.find(p => p.id === 'pair-bias')
+    assert.equal(pairBias.verdict.status, 'inconclusive')
+    assert.equal(pairBias.winner, 'tie')
+    assert.match(pairBias.verdict.explain, /Position-bias disagreement/)
+    assert.ok(delta.pareto.betterOn.includes('pairwise:pair-ok'))
+    assert.ok(delta.pareto.incomparableOn.includes('pairwise:pair-bias'))
+  })
+})
+
+test('compareArms computes gateChange and Pareto relations accurately', () => {
+  const loaded = loadSpec({
+    version: 1,
+    evaluators: [
+      { id: 'ok', type: 'metric', field: 'status', equals: 'completed', required: true },
+      { id: 'budget', type: 'metric', field: 'usage.outputTokens', max: 100 }
+    ]
+  })
+
+  const cmp = compareArms({
+    arms: [
+      { name: 'base', status: 'completed', usage: { outputTokens: 150 } },
+      { name: 'better', status: 'completed', usage: { outputTokens: 80 } },
+      { name: 'regressed', status: 'incomplete', usage: { outputTokens: 50 } },
+      { name: 'same', status: 'completed', usage: { outputTokens: 120 } }
+    ]
+  }, loaded)
+
+  const byName = Object.fromEntries(cmp.comparisons.map(c => [c.name, c]))
+  assert.equal(byName.better.gateChange, 'maintained_pass')
+  assert.equal(byName.better.pareto.relation, 'dominates')
+  assert.equal(byName.regressed.gateChange, 'regressed_from_pass')
+  assert.equal(byName.regressed.pareto.relation, 'tradeoff')
+  assert.equal(byName.same.pareto.relation, 'equal')
+})
+
+test('aggregateVerdict follows strict gate precedence', () => {
+  const make = (id, status, required, score = null) => ({ id, required, verdict: { status, score, explain: status } })
+  assert.equal(aggregateVerdict([make('a', 'fail', true), make('b', 'error', true)]).status, 'error')
+  assert.equal(aggregateVerdict([make('a', 'fail', true), make('b', 'inconclusive', true)]).status, 'fail')
+  assert.equal(aggregateVerdict([make('a', 'pass', true), make('b', 'skipped', true)]).status, 'inconclusive')
+  assert.equal(aggregateVerdict([make('a', 'pass', true), make('b', 'fail', false)]).status, 'pass')
+  // Without required gates, all evaluators form the pool
+  assert.equal(aggregateVerdict([make('a', 'pass', false), make('b', 'fail', false)]).status, 'fail')
+  assert.equal(aggregateVerdict([make('a', 'skipped', false)]).status, 'inconclusive')
+  // Empty pool must never falsely pass
+  assert.equal(aggregateVerdict([]).status, 'inconclusive')
+})
+
+test('regression: require_changes false, pairwise score_from, pairwise-only spec, and duplicate arm names', () => {
+  // 1. require_changes: false enforces no edits
+  const noEditSpec = loadSpec({
+    version: 1,
+    evaluators: [{ id: 'clean', type: 'diff', require_changes: false, required: true }]
+  })
+  assert.equal(evaluateRun({ workspaceDiff: { changedFiles: [], addedFiles: [], deletedFiles: [] } }, noEditSpec).verdict.status, 'pass')
+  const dirty = evaluateRun({ workspaceDiff: { changedFiles: ['src/a.js'], addedFiles: [], deletedFiles: [] } }, noEditSpec)
+  assert.equal(dirty.verdict.status, 'fail')
+  assert.equal(dirty.evaluators[0].evidence.violations[0].rule, 'require_changes')
+  assert.equal(dirty.evaluators[0].evidence.violations[0].expected, false)
+
+  // 2. score_from cannot reference a pairwise evaluator
+  assert.throws(() => validateSpec({
+    version: 1,
+    score_from: 'pw',
+    evaluators: [{ id: 'pw', type: 'external', scope: 'pairwise', command: 'node x.mjs' }]
+  }), /pairwise/)
+
+  // 3. Pairwise-only spec: evaluateRun returns inconclusive; compareArms uses pairwise verdict
+  withTempDir(dir => {
+    const judge = join(dir, 'pw.mjs')
+    writeFileSync(judge, 'console.log(JSON.stringify({ status: "pass", winner: "B", explain: "B better" }))', 'utf8')
+    const pwOnly = loadSpec({
+      version: 1,
+      evaluators: [{ id: 'pw', type: 'external', scope: 'pairwise', command: [process.execPath, judge] }]
+    })
+    const evalOut = evaluateRun({ status: 'completed' }, pwOnly)
+    assert.equal(evalOut.verdict.status, 'inconclusive')
+    assert.equal(evalOut.verdict.explain, 'No single-arm evaluators ran.')
+    const cmpOut = compareArms({
+      arms: [
+        { name: 'base', status: 'completed' },
+        { name: 'var', status: 'completed' }
+      ]
+    }, pwOnly)
+    assert.equal(cmpOut.verdict.status, 'pass')
+  })
+
+  // 4. Duplicate arm names throw
+  assert.throws(() => compareArms({
+    arms: [
+      { name: 'dup', status: 'completed' },
+      { name: 'dup', status: 'completed' }
+    ]
+  }, noEditSpec), /Duplicate arm name: dup/)
+})
+
+test('CLI supports validate, evaluate, compare, --result -, --json, and error reporting', () => {
+  withTempDir(dir => {
+    const specFile = join(dir, 'eval.yaml')
+    const resultFile = join(dir, 'run.json')
+    writeFileSync(specFile, 'version: 1\ntask: cli-test\nevaluators:\n  - id: st\n    type: metric\n    field: status\n    equals: completed\n    required: true\n', 'utf8')
+    writeFileSync(resultFile, JSON.stringify({ id: 's1', status: 'completed' }), 'utf8')
+
+    const v = runCli(['validate', '--spec', specFile])
+    assert.equal(v.status, 0)
+    assert.equal(JSON.parse(v.stdout).valid, true)
+
+    const e = runCli(['evaluate', '--result', resultFile, '--spec', specFile])
+    assert.equal(e.status, 0)
+    assert.equal(JSON.parse(e.stdout).verdict.status, 'pass')
+
+    const piped = runCli(['evaluate', '--result', '-', '--spec', specFile], {
+      input: JSON.stringify({ id: 's2', status: 'step_limit' })
+    })
+    assert.equal(piped.status, 0)
+    assert.equal(JSON.parse(piped.stdout).verdict.status, 'fail')
+
+    const viaJson = runCli(['--json'], {
+      input: JSON.stringify({
+        action: 'compare',
+        spec: { version: 1, evaluators: [{ id: 'st', type: 'metric', field: 'status', equals: 'completed', required: true }] },
+        result: {
+          arms: [
+            { name: 'base', status: 'incomplete' },
+            { name: 'var', status: 'completed' }
+          ]
+        }
+      })
+    })
+    assert.equal(viaJson.status, 0)
+    const parsedCmp = JSON.parse(viaJson.stdout)
+    assert.equal(parsedCmp.action, 'compare')
+    assert.equal(parsedCmp.comparisons[0].gateChange, 'improved_to_pass')
+
+    const bad = runCli(['unknown-action'])
+    assert.equal(bad.status, 1)
+    const badJson = JSON.parse(bad.stdout)
+    assert.equal(badJson.schemaVersion, 1)
+    assert.match(badJson.error.message, /Unknown action/)
+  })
+})

@@ -1,0 +1,37 @@
+{
+  "name": "@dsh-agent-rsi/eval",
+  "version": "0.1.0",
+  "description": "Evaluate and compare DeepSeek Harness replay runs with declarative specs and structured verdicts.",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "dsh-rsi-eval": "cli.mjs",
+    "dsh-eval": "cli.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "cli.mjs",
+    "spec.mjs",
+    "diff.mjs",
+    "evaluators.mjs",
+    "compare.mjs",
+    "README.zh-CN.md",
+    "PROTOCOL.md",
+    "PROTOCOL.zh-CN.md"
+  ],
+  "dependencies": {
+    "yaml": "^2.8.0"
+  },
+  "scripts": {
+    "test": "node --test eval.test.mjs",
+    "test:all": "node --test eval.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dsh-agent-rsi/eval.git"
+  }
+}
