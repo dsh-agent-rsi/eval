@@ -106,11 +106,13 @@ test('spec validation enforces schema, uniqueness, regex, and overlay rules', ()
     version: 1,
     evaluators: [{ id: 'cmd', type: 'command', command: 'echo ok', overlay: [{ from: 'a', to: 'b' }] }]
   }), /overlay requires isolate/)
-  // Reject overlay traversal
-  assert.throws(() => validateSpec({
-    version: 1,
-    evaluators: [{ id: 'cmd', type: 'command', command: 'echo ok', isolate: true, overlay: [{ from: 'a', to: '../escape' }] }]
-  }), /traversal/)
+  // Reject overlay traversal (POSIX and Windows separators)
+  for (const badTo of ['../escape', '..\\escape', 'a/../../escape', 'a\\..\\..\\escape']) {
+    assert.throws(() => validateSpec({
+      version: 1,
+      evaluators: [{ id: 'cmd', type: 'command', command: 'echo ok', isolate: true, overlay: [{ from: 'a', to: badTo }] }]
+    }), /traversal/, `expected traversal rejection for ${badTo}`)
+  }
   // Reject swap_order on single external evaluator
   assert.throws(() => validateSpec({
     version: 1,
@@ -121,6 +123,15 @@ test('spec validation enforces schema, uniqueness, regex, and overlay rules', ()
     version: 1,
     evaluators: [{ id: 'ext', type: 'external', scope: 'pairwise', command: 'node x.mjs', min_score: 0.8 }]
   }), /single/)
+  // Reject expose_fields on single external evaluator or prototype segment
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', command: 'node x.mjs', expose_fields: ['steps'] }]
+  }), /pairwise/)
+  assert.throws(() => validateSpec({
+    version: 1,
+    evaluators: [{ id: 'ext', type: 'external', scope: 'pairwise', command: 'node x.mjs', expose_fields: ['__proto__.x'] }]
+  }), /expose_fields path/)
   // Reject prototype path segments
   assert.throws(() => validateSpec({
     version: 1,
@@ -406,18 +417,18 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
     writeFileSync(consistentPair, `
       import { readFileSync } from 'node:fs'
       const req = JSON.parse(readFileSync(0, 'utf8'))
-      const leaked = Object.hasOwn(req.candidateA.result, 'name') ||
-        Object.hasOwn(req.candidateA.result, 'variant') ||
-        Object.hasOwn(req.candidateB.result, 'name') ||
-        Object.hasOwn(req.candidateB.result, 'variant') ||
-        Object.hasOwn(req, 'baseline') ||
-        Object.hasOwn(req, 'treatment')
+      const forbiddenKeys = ['name', 'variant', 'cwd', 'id', 'parent', 'model', 'replay', 'store', 'result', 'provenance']
+      const leaked = Object.hasOwn(req, 'baseline') ||
+        Object.hasOwn(req, 'treatment') ||
+        forbiddenKeys.some(k => Object.hasOwn(req.candidateA, k) || Object.hasOwn(req.candidateB, k)) ||
+        req.candidateA.evaluators.some(e => Object.hasOwn(e, 'evidence')) ||
+        req.candidateB.evaluators.some(e => Object.hasOwn(e, 'evidence'))
       if (leaked) {
         console.log(JSON.stringify({ status: 'error', explain: 'identity leaked into blind pairwise payload' }))
         process.exit(0)
       }
-      const aLen = req.candidateA.result.finalText.length
-      const bLen = req.candidateB.result.finalText.length
+      const aLen = req.candidateA.finalText.length
+      const bLen = req.candidateB.finalText.length
       const winner = aLen < bLen ? 'A' : bLen < aLen ? 'B' : 'tie'
       console.log(JSON.stringify({
         status: 'pass',
@@ -426,7 +437,8 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
         explain: 'shorter wins',
         evidence: {
           hasSpecDir: typeof req.specDir === 'string' && req.specDir.length > 0,
-          hasPatchA: typeof req.candidateA.workspaceDiff?.patch === 'string'
+          hasPatchA: typeof req.candidateA.workspaceDiff?.patch === 'string',
+          extraA: req.candidateA.extra ?? null
         }
       }))
     `, 'utf8')
@@ -444,7 +456,7 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
         { id: 'quality', type: 'external', command: [process.execPath, singleOk], required: true },
         { id: 'scored', type: 'external', command: [process.execPath, scoreOnly], min_score: 0.8 },
         { id: 'broken', type: 'external', command: [process.execPath, badJson] },
-        { id: 'pair-ok', type: 'external', scope: 'pairwise', swap_order: true, command: [process.execPath, consistentPair] },
+        { id: 'pair-ok', type: 'external', scope: 'pairwise', swap_order: true, expose_fields: ['steps'], command: [process.execPath, consistentPair] },
         { id: 'pair-bias', type: 'external', scope: 'pairwise', swap_order: true, command: [process.execPath, biasedPair] }
       ]
     })
@@ -479,6 +491,12 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
       parent: 'sess-1',
       arms: [
         {
+          id: 'child-base',
+          parent: 'sess-1',
+          cwd: '/tmp/replay/baseline',
+          store: '/tmp/store',
+          model: { id: 'm1' },
+          replay: 'after_step',
           name: 'baseline',
           variant: { system: 'base' },
           status: 'completed',
@@ -489,6 +507,12 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
           workspaceDiff: { changedFiles: ['a.js'], addedFiles: [], deletedFiles: [], patch: '+base' }
         },
         {
+          id: 'child-var',
+          parent: 'sess-1',
+          cwd: '/tmp/replay/writer',
+          store: '/tmp/store',
+          model: { id: 'm2' },
+          replay: 'injected_prompt',
           name: 'concise',
           variant: { system: 'short' },
           status: 'completed',
@@ -505,6 +529,9 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
     assert.equal(cmp.verdict.status, 'pass')
     assert.equal(cmp.baseline, 'baseline')
     const delta = cmp.comparisons[0]
+    assert.equal(delta.singleVerdict.status, 'pass')
+    assert.equal(delta.pairwiseVerdict.status, 'inconclusive')
+    assert.equal(delta.admissionVerdict.status, 'pass')
     assert.equal(delta.gateChange, 'maintained_pass')
     assert.equal(delta.resourceDeltas.steps, -2)
     assert.equal(delta.resourceDeltas.usage.outputTokens, null)
@@ -513,12 +540,15 @@ test('external evaluator passes specDir and workspaceDiff.patch, supports min_sc
     assert.equal(pairOk.winner, 'treatment')
     assert.equal(pairOk.evidence.forward.evidence.hasSpecDir, true)
     assert.equal(pairOk.evidence.forward.evidence.hasPatchA, true)
+    assert.deepEqual(pairOk.evidence.forward.evidence.extraA, { steps: 4 })
     const pairBias = delta.pairwise.find(p => p.id === 'pair-bias')
     assert.equal(pairBias.verdict.status, 'inconclusive')
     assert.equal(pairBias.winner, 'tie')
     assert.match(pairBias.verdict.explain, /Position-bias disagreement/)
     assert.ok(delta.pareto.betterOn.includes('pairwise:pair-ok'))
     assert.ok(delta.pareto.incomparableOn.includes('pairwise:pair-bias'))
+    assert.equal(delta.pareto.relation, 'incomparable')
+    assert.equal(delta.pareto.observedRelation, 'dominates')
   })
 })
 
@@ -654,3 +684,154 @@ test('CLI supports validate, evaluate, compare, --result -, --json, and error re
     assert.match(badJson.error.message, /Unknown action/)
   })
 })
+
+test('regression: required pairwise gates block admission and top-level verdict', () => {
+  withTempDir(dir => {
+    const judge = join(dir, 'gate-judge.mjs')
+    writeFileSync(judge, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      const ok = req.candidateB.finalText.includes('ACCEPT')
+      console.log(JSON.stringify({
+        status: ok ? 'pass' : 'fail',
+        winner: ok ? 'B' : 'A',
+        explain: ok ? 'Accepted' : 'Rejected'
+      }))
+    `, 'utf8')
+
+    const spec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'completed', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'judge', type: 'external', scope: 'pairwise', required: true, command: [process.execPath, judge] }
+      ]
+    })
+
+    // All treatment arms fail required pairwise -> top-level verdict must fail
+    const allFail = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed', finalText: 'base' },
+        { name: 'writer', status: 'completed', finalText: 'reject-1' },
+        { name: 'short', status: 'completed', finalText: 'reject-2' }
+      ],
+      comparison: { baseline: 'baseline' }
+    }, spec)
+    assert.equal(allFail.verdict.status, 'fail')
+    for (const c of allFail.comparisons) {
+      assert.equal(c.singleVerdict.status, 'pass')
+      assert.equal(c.pairwiseVerdict.status, 'fail')
+      assert.equal(c.admissionVerdict.status, 'fail')
+      assert.equal(c.gateChange, 'regressed_from_pass')
+    }
+
+    // One treatment passes, one fails -> top-level pass listing only admitted arm
+    const mixed = compareArms({
+      arms: [
+        { name: 'baseline', status: 'completed', finalText: 'base' },
+        { name: 'rejected', status: 'completed', finalText: 'reject-1' },
+        { name: 'accepted', status: 'completed', finalText: 'ACCEPT' }
+      ],
+      comparison: { baseline: 'baseline' }
+    }, spec)
+    assert.equal(mixed.verdict.status, 'pass')
+    assert.match(mixed.verdict.explain, /1\/2 treatment arm\(s\) passed admission gates \(accepted\)/)
+    const rej = mixed.comparisons.find(c => c.name === 'rejected')
+    const acc = mixed.comparisons.find(c => c.name === 'accepted')
+    assert.equal(rej.admissionVerdict.status, 'fail')
+    assert.equal(acc.admissionVerdict.status, 'pass')
+  })
+})
+
+test('regression: swap_order checks verdict status agreement and scoreDelta', () => {
+  withTempDir(dir => {
+    const judge = join(dir, 'swap-status.mjs')
+    writeFileSync(judge, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      const mode = req.candidateA.finalText.startsWith('BASE:') ? 'forward' : 'reversed'
+      const tag = mode === 'forward' ? req.candidateA.finalText.slice(5) : req.candidateB.finalText.slice(5)
+      if (tag === 'inc') {
+        const out = mode === 'forward'
+          ? { status: 'pass', score: 0.9, winner: 'B', explain: 'fwd pass' }
+          : { status: 'inconclusive', score: null, winner: 'A', explain: 'rev inc' }
+        console.log(JSON.stringify(out))
+      } else if (tag === 'diff') {
+        const out = mode === 'forward'
+          ? { status: 'pass', score: 0.9, winner: 'B', explain: 'fwd pass' }
+          : { status: 'fail', score: 0.3, winner: 'A', explain: 'rev fail' }
+        console.log(JSON.stringify(out))
+      } else {
+        const out = mode === 'forward'
+          ? { status: 'pass', score: 0.9, winner: 'B', explain: 'fwd pass' }
+          : { status: 'pass', score: 0.7, winner: 'A', explain: 'rev pass' }
+        console.log(JSON.stringify(out))
+      }
+    `, 'utf8')
+
+    const spec = loadSpec({
+      version: 1,
+      evaluators: [
+        { id: 'pw', type: 'external', scope: 'pairwise', swap_order: true, required: true, command: [process.execPath, judge] }
+      ]
+    })
+
+    const inc = compareArms({
+      arms: [{ name: 'b', finalText: 'BASE:inc' }, { name: 't', finalText: 'T' }]
+    }, spec)
+    assert.equal(inc.comparisons[0].pairwise[0].verdict.status, 'inconclusive')
+    assert.equal(inc.comparisons[0].pairwise[0].winner, 'tie')
+    assert.equal(inc.comparisons[0].pairwise[0].evidence.winnerConsistent, true)
+    assert.equal(inc.comparisons[0].pairwise[0].evidence.statusConsistent, false)
+    assert.equal(inc.verdict.status, 'inconclusive')
+
+    const diff = compareArms({
+      arms: [{ name: 'b', finalText: 'BASE:diff' }, { name: 't', finalText: 'T' }]
+    }, spec)
+    assert.equal(diff.comparisons[0].pairwise[0].verdict.status, 'inconclusive')
+    assert.equal(diff.comparisons[0].pairwise[0].winner, 'tie')
+    assert.equal(diff.verdict.status, 'inconclusive')
+
+    const ok = compareArms({
+      arms: [{ name: 'b', finalText: 'BASE:ok' }, { name: 't', finalText: 'T' }]
+    }, spec)
+    const pw = ok.comparisons[0].pairwise[0]
+    assert.equal(pw.verdict.status, 'pass')
+    assert.equal(pw.winner, 'treatment')
+    assert.ok(Math.abs(pw.verdict.score - 0.8) < 1e-9)
+    assert.ok(Math.abs(pw.evidence.scoreDelta - 0.2) < 1e-9)
+    assert.equal(ok.verdict.status, 'pass')
+  })
+})
+
+test('regression: Pareto returns incomparable when dimensions are missing and explicit nonexistent baseline throws', () => {
+  const spec = loadSpec({
+    version: 1,
+    evaluators: [
+      { id: 'q', type: 'metric', field: 'quality', min: 1, required: true },
+      { id: 'cost', type: 'metric', field: 'cost', min: 1, required: true }
+    ]
+  })
+  const cmp = compareArms({
+    arms: [
+      { name: 'base', quality: 0, cost: 1 },
+      { name: 'cand', quality: 1, cost: null }
+    ]
+  }, spec)
+  const pareto = cmp.comparisons[0].pareto
+  assert.equal(pareto.relation, 'incomparable')
+  assert.equal(pareto.observedRelation, 'dominates')
+  assert.ok(pareto.betterOn.includes('evaluator:q.status'))
+  assert.ok(pareto.betterOn.includes('evaluator:q.score'))
+  assert.ok(pareto.incomparableOn.includes('verdict.status'))
+  assert.ok(pareto.incomparableOn.includes('evaluator:cost.status'))
+  assert.ok(pareto.incomparableOn.includes('evaluator:cost.score'))
+
+  assert.throws(() => compareArms({
+    arms: [
+      { name: 'a', quality: 1, cost: 1 },
+      { name: 'b', quality: 1, cost: 1 }
+    ],
+    comparison: { baseline: 'nonexistent' }
+  }, spec), /Baseline arm "nonexistent" not found/)
+})
+

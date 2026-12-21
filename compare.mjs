@@ -1,5 +1,5 @@
 import { resolveWorkspaceDiff } from './diff.mjs'
-import { evaluateRun, runExternalEvaluator } from './evaluators.mjs'
+import { aggregateVerdict, evaluateRun, getByPath, runExternalEvaluator } from './evaluators.mjs'
 
 const RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
 const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
@@ -63,8 +63,12 @@ function computePareto(baseEval, treatEval, pairwiseResults = []) {
     compareDim(`evaluator:${tRes.id}.status`, statusRank(bRes.verdict.status), statusRank(tRes.verdict.status))
     const bScore = bRes.verdict.score
     const tScore = tRes.verdict.score
-    if (typeof bScore === 'number' && Number.isFinite(bScore) && typeof tScore === 'number' && Number.isFinite(tScore)) {
+    const bFinite = typeof bScore === 'number' && Number.isFinite(bScore)
+    const tFinite = typeof tScore === 'number' && Number.isFinite(tScore)
+    if (bFinite && tFinite) {
       compareDim(`evaluator:${tRes.id}.score`, bScore, tScore)
+    } else if (bFinite || tFinite) {
+      incomparableOn.push(`evaluator:${tRes.id}.score`)
     }
   }
 
@@ -81,23 +85,55 @@ function computePareto(baseEval, treatEval, pairwiseResults = []) {
     }
   }
 
+  let observedRelation
+  if (betterOn.length > 0 && worseOn.length > 0) observedRelation = 'tradeoff'
+  else if (betterOn.length > 0 && worseOn.length === 0) observedRelation = 'dominates'
+  else if (worseOn.length > 0 && betterOn.length === 0) observedRelation = 'dominated'
+  else if (equalOn.length > 0) observedRelation = 'equal'
+  else observedRelation = 'incomparable'
+
   let relation
   if (betterOn.length > 0 && worseOn.length > 0) relation = 'tradeoff'
-  else if (betterOn.length > 0 && worseOn.length === 0) relation = 'dominates'
-  else if (worseOn.length > 0 && betterOn.length === 0) relation = 'dominated'
   else if (incomparableOn.length > 0) relation = 'incomparable'
-  else relation = 'equal'
+  else relation = observedRelation
 
-  return { relation, betterOn, worseOn, equalOn, incomparableOn }
+  return { relation, observedRelation, betterOn, worseOn, equalOn, incomparableOn }
 }
 
-function toBlindCandidate(rec) {
-  const { name: _name, variant: _variant, ...sanitizedResult } = rec.result ?? {}
+function sanitizeDiffForBlind(diff) {
+  if (!diff) return null
   return {
-    result: sanitizedResult,
-    workspaceDiff: rec.workspaceDiff ?? null,
-    evaluation: rec.evaluation
+    hasChanges: diff.hasChanges,
+    changedFiles: diff.changedFiles,
+    addedFiles: diff.addedFiles,
+    deletedFiles: diff.deletedFiles,
+    stat: diff.stat ?? '',
+    patch: diff.patch ?? '',
+    patchTruncated: Boolean(diff.patchTruncated)
   }
+}
+
+function toBlindCandidate(rec, exposeFields = []) {
+  const candidate = {
+    finalText: typeof rec.result?.finalText === 'string' ? rec.result.finalText : '',
+    status: rec.result?.status ?? null,
+    workspaceDiff: sanitizeDiffForBlind(rec.workspaceDiff),
+    evaluators: rec.evaluation.evaluators.map(e => ({
+      id: e.id,
+      type: e.type,
+      required: e.required,
+      verdict: e.verdict
+    }))
+  }
+  if (exposeFields.length > 0) {
+    const extra = {}
+    for (const field of exposeFields) {
+      const { found, value } = getByPath(rec.result, field)
+      extra[field] = found ? value : null
+    }
+    candidate.extra = extra
+  }
+  return candidate
 }
 
 function mapRawWinner(rawWinner, slotA, slotB) {
@@ -108,6 +144,7 @@ function mapRawWinner(rawWinner, slotA, slotB) {
 
 function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
   const started = Date.now()
+  const exposeFields = specItem.expose_fields ?? []
   const basePayload = {
     schemaVersion: 1,
     scope: 'pairwise',
@@ -118,8 +155,8 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
 
   const forward = runExternalEvaluator(specItem, {
     ...basePayload,
-    candidateA: toBlindCandidate(baseline),
-    candidateB: toBlindCandidate(treatment)
+    candidateA: toBlindCandidate(baseline, exposeFields),
+    candidateB: toBlindCandidate(treatment, exposeFields)
   }, { specDir: loadedSpec.specDir })
 
   if (forward.verdict.status === 'error') {
@@ -154,8 +191,8 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
 
   const reversed = runExternalEvaluator(specItem, {
     ...basePayload,
-    candidateA: toBlindCandidate(treatment),
-    candidateB: toBlindCandidate(baseline)
+    candidateA: toBlindCandidate(treatment, exposeFields),
+    candidateB: toBlindCandidate(baseline, exposeFields)
   }, { specDir: loadedSpec.specDir })
 
   if (reversed.verdict.status === 'error') {
@@ -171,7 +208,30 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
   }
 
   const reversedMapped = mapRawWinner(reversed.winner ?? 'tie', 'treatment', 'baseline')
-  const consistent = forwardMapped === reversedMapped
+  const forwardStatus = forward.verdict.status
+  const reversedStatus = reversed.verdict.status
+  const nonDecisive = ['inconclusive', 'skipped'].includes(forwardStatus) || ['inconclusive', 'skipped'].includes(reversedStatus)
+  const winnerConsistent = forwardMapped === reversedMapped
+  const statusConsistent = forwardStatus === reversedStatus
+  const fScore = forward.verdict.score
+  const rScore = reversed.verdict.score
+  const bothScored = typeof fScore === 'number' && Number.isFinite(fScore) && typeof rScore === 'number' && Number.isFinite(rScore)
+  const scoreDelta = bothScored ? Math.abs(fScore - rScore) : null
+  const combinedScore = bothScored ? (fScore + rScore) / 2 : (fScore ?? rScore ?? null)
+  const consistent = !nonDecisive && winnerConsistent && statusConsistent
+
+  let explain
+  if (consistent) {
+    explain = `${forward.verdict.explain} (swap-order consistent: ${forwardStatus}, ${forwardMapped})`
+  } else if (nonDecisive) {
+    explain = `Swap-order inconclusive: forward was "${forwardStatus}" (${forwardMapped}), swapped was "${reversedStatus}" (${reversedMapped}).`
+  } else if (!winnerConsistent && !statusConsistent) {
+    explain = `Swap-order disagreement: forward (${forwardStatus}, ${forwardMapped}) vs swapped (${reversedStatus}, ${reversedMapped}).`
+  } else if (!winnerConsistent) {
+    explain = `Position-bias disagreement: forward picked "${forwardMapped}", swapped picked "${reversedMapped}".`
+  } else {
+    explain = `Swap-order status disagreement: forward was "${forwardStatus}", swapped was "${reversedStatus}" (both picked "${forwardMapped}").`
+  }
 
   return {
     id: specItem.id,
@@ -181,20 +241,15 @@ function runPairwiseCheck(specItem, baseline, treatment, loadedSpec) {
     durationMs: Date.now() - started,
     winner: consistent ? forwardMapped : 'tie',
     verdict: consistent
-      ? {
-          status: forward.verdict.status,
-          score: forward.verdict.score,
-          explain: `${forward.verdict.explain} (swap-order consistent: ${forwardMapped})`
-        }
-      : {
-          status: 'inconclusive',
-          score: null,
-          explain: `Position-bias disagreement: forward picked "${forwardMapped}", swapped picked "${reversedMapped}".`
-        },
+      ? { status: forwardStatus, score: combinedScore, explain }
+      : { status: 'inconclusive', score: null, explain },
     evidence: {
       forward: { ...forward, mappedWinner: forwardMapped },
       reversed: { ...reversed, mappedWinner: reversedMapped },
-      consistent
+      consistent,
+      winnerConsistent,
+      statusConsistent,
+      scoreDelta
     }
   }
 }
@@ -212,9 +267,16 @@ export function compareArms(comparisonInput, loadedSpec) {
     seenNames.add(arm.name)
   }
   const requestedBaseline = comparisonInput.comparison?.baseline
-  const baselineEntry = requestedBaseline
-    ? normalized.find(a => a.name === requestedBaseline) ?? normalized[0]
-    : normalized[0]
+  let baselineEntry
+  if (requestedBaseline !== undefined && requestedBaseline !== null) {
+    if (typeof requestedBaseline !== 'string' || !requestedBaseline.trim())
+      throw new Error('Invalid comparison.baseline: expected non-empty arm name')
+    baselineEntry = normalized.find(a => a.name === requestedBaseline)
+    if (!baselineEntry)
+      throw new Error(`Baseline arm "${requestedBaseline}" not found in arms`)
+  } else {
+    baselineEntry = normalized[0]
+  }
   const treatmentEntries = normalized.filter(a => a !== baselineEntry)
 
   const armRecords = normalized.map(entry => {
@@ -233,7 +295,6 @@ export function compareArms(comparisonInput, loadedSpec) {
   })
 
   const baseRec = armRecords.find(r => r.name === baselineEntry.name && r.result === baselineEntry.result)
-  const treatmentRecords = armRecords.filter(r => r !== baseRec)
   const pairwiseEvaluators = loadedSpec.spec.evaluators.filter(e => e.type === 'external' && e.scope === 'pairwise')
   const hasSingleEvaluators = loadedSpec.spec.evaluators.some(e => !(e.type === 'external' && e.scope === 'pairwise'))
 
@@ -265,10 +326,19 @@ export function compareArms(comparisonInput, loadedSpec) {
     resourceDeltas.usage = usageDelta
 
     const pairwise = pairwiseEvaluators.map(item => runPairwiseCheck(item, baseRec, treatRec, loadedSpec))
+    const singleVerdict = treatRec.evaluation.verdict
+    const pairwiseVerdict = pairwise.length > 0 ? aggregateVerdict(pairwise) : null
+    const admissionVerdict = aggregateVerdict(
+      [...treatRec.evaluation.evaluators, ...pairwise],
+      { scoreFrom: loadedSpec.spec.score_from ?? null }
+    )
 
     return {
       name: treatRec.name,
-      gateChange: computeGateChange(baseRec.evaluation.verdict.status, treatRec.evaluation.verdict.status),
+      singleVerdict,
+      pairwiseVerdict,
+      admissionVerdict,
+      gateChange: computeGateChange(baseRec.evaluation.verdict.status, admissionVerdict.status),
       evaluatorDeltas,
       resourceDeltas,
       pareto: computePareto(baseRec.evaluation, treatRec.evaluation, pairwise),
@@ -277,37 +347,30 @@ export function compareArms(comparisonInput, loadedSpec) {
   })
 
   const allArmStatuses = armRecords.map(r => r.evaluation.verdict.status)
-  const treatmentStatuses = treatmentRecords.map(r => r.evaluation.verdict.status)
   const pairwiseStatuses = comparisons.flatMap(c => (c.pairwise ?? []).map(p => p.verdict.status))
+  const admissionStatuses = comparisons.map(c => c.admissionVerdict.status)
 
   let verdictStatus
   let explain
-  if (allArmStatuses.includes('error') || pairwiseStatuses.includes('error')) {
+  if (allArmStatuses.includes('error') || pairwiseStatuses.includes('error') || admissionStatuses.includes('error')) {
     verdictStatus = 'error'
     explain = 'One or more arms or pairwise checks errored.'
-  } else if (!hasSingleEvaluators) {
-    if (pairwiseStatuses.includes('pass')) {
-      verdictStatus = 'pass'
-      explain = `Completed pairwise comparison across ${treatmentRecords.length} treatment arm(s).`
-    } else if (pairwiseStatuses.includes('inconclusive')) {
-      verdictStatus = 'inconclusive'
-      explain = `Pairwise comparison inconclusive across ${treatmentRecords.length} treatment arm(s).`
-    } else {
-      verdictStatus = 'fail'
-      explain = `Pairwise comparison did not pass across ${treatmentRecords.length} treatment arm(s).`
-    }
-  } else if (treatmentStatuses.includes('pass')) {
+  } else if (admissionStatuses.includes('pass')) {
     verdictStatus = 'pass'
-    const passing = treatmentRecords
-      .filter(r => r.evaluation.verdict.status === 'pass')
-      .map(r => r.name)
-    explain = `${passing.length} treatment arm(s) passed (${passing.join(', ')}); baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}.`
-  } else if (treatmentStatuses.includes('inconclusive')) {
+    const admitted = comparisons.filter(c => c.admissionVerdict.status === 'pass').map(c => c.name)
+    explain = !hasSingleEvaluators
+      ? `${admitted.length}/${comparisons.length} treatment arm(s) passed pairwise gates (${admitted.join(', ')}).`
+      : `${admitted.length}/${comparisons.length} treatment arm(s) passed admission gates (${admitted.join(', ')}); baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}.`
+  } else if (admissionStatuses.includes('inconclusive')) {
     verdictStatus = 'inconclusive'
-    explain = `No treatment arm passed; at least one treatment arm was inconclusive (baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}).`
+    explain = !hasSingleEvaluators
+      ? `Pairwise comparison inconclusive across ${comparisons.length} treatment arm(s).`
+      : `0/${comparisons.length} treatment arm(s) passed admission gates; at least one was inconclusive (baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}).`
   } else {
     verdictStatus = 'fail'
-    explain = `No treatment arm passed (baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}).`
+    explain = !hasSingleEvaluators
+      ? `Pairwise comparison did not pass across ${comparisons.length} treatment arm(s).`
+      : `0/${comparisons.length} treatment arm(s) passed admission gates (baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}).`
   }
 
   return {

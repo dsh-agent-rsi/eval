@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { dirname, isAbsolute, normalize, resolve } from 'node:path'
+import { dirname, isAbsolute, posix, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
 export const EVALUATOR_TYPES = Object.freeze(['metric', 'diff', 'command', 'external'])
@@ -19,7 +19,7 @@ const COMMAND_KEYS = new Set([
   'stdout_contains', 'stdout_matches'
 ])
 const EXTERNAL_KEYS = new Set([
-  ...COMMON_KEYS, 'command', 'timeout_ms', 'scope', 'swap_order', 'min_score', 'config', 'env'
+  ...COMMON_KEYS, 'command', 'timeout_ms', 'scope', 'swap_order', 'min_score', 'expose_fields', 'config', 'env'
 ])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
@@ -95,9 +95,9 @@ function validateOverlay(overlay, label) {
     const to = assertNonEmptyString(entry.to, `${label}[${idx}].to`)
     if (isAbsolute(to) || /^[A-Za-z]:[\\/]/.test(to))
       throw new Error(`Invalid ${label}[${idx}].to: must be a relative path`)
-    const normalized = normalize(to.replaceAll('\\', '/'))
+    const normalized = posix.normalize(to.replaceAll('\\', '/'))
     const parts = normalized.split('/')
-    if (!normalized || normalized === '.' || parts.includes('..'))
+    if (!normalized || normalized === '.' || parts.includes('..') || normalized.startsWith('/'))
       throw new Error(`Invalid ${label}[${idx}].to: path traversal is not allowed`)
     return { from, to: normalized }
   })
@@ -268,6 +268,17 @@ function validateEvaluator(raw, index) {
       throw new Error(`Invalid ${label}.min_score: only valid when scope is "single"`)
     minScore = raw.min_score
   }
+  let exposeFields
+  if (raw.expose_fields !== undefined) {
+    if (scope !== 'pairwise')
+      throw new Error(`Invalid ${label}.expose_fields: only valid when scope is "pairwise"`)
+    exposeFields = assertStringArray(raw.expose_fields, `${label}.expose_fields`)
+    for (const field of exposeFields) {
+      const segments = field.split('.')
+      if (segments.some(s => !s || FORBIDDEN_SEGMENTS.has(s)))
+        throw new Error(`Invalid ${label}.expose_fields path: ${field}`)
+    }
+  }
   const config = raw.config ?? {}
   if (!isPlainObject(config))
     throw new Error(`Invalid ${label}.config: expected plain object`)
@@ -278,6 +289,7 @@ function validateEvaluator(raw, index) {
     scope,
     swap_order: swapOrder,
     ...(minScore !== undefined && { min_score: minScore }),
+    ...(exposeFields !== undefined && { expose_fields: exposeFields }),
     config,
     ...(raw.env !== undefined && { env: assertEnv(raw.env, `${label}.env`) })
   }

@@ -91,8 +91,9 @@ Delegates evaluation (e.g. trajectory inspection, LLM-as-judge, pairwise prefere
 - `command` (required): non-empty string or non-empty string array
 - `timeout_ms` (optional integer `1..3600000`, default `120000`)
 - `scope` (optional): `"single"` (default) or `"pairwise"`
-- `swap_order` (optional boolean, default `false`): only valid when `scope: "pairwise"`. Runs `(baseline, treatment)` and `(treatment, baseline)` in neutral `candidateA`/`candidateB` slots; disagreements return `status: "inconclusive"`, `winner: "tie"`.
+- `swap_order` (optional boolean, default `false`): only valid when `scope: "pairwise"`. Runs `(baseline, treatment)` and `(treatment, baseline)` in neutral `candidateA`/`candidateB` slots; requires both winner and verdict status agreement (and rejects `inconclusive`/`skipped` runs), otherwise returns `status: "inconclusive"`, `winner: "tie"`. Records `evidence.winnerConsistent`, `evidence.statusConsistent`, and `evidence.scoreDelta`.
 - `min_score` (optional finite number): only valid when `scope: "single"`. Allows the executable to omit `status` and enforces `score >= min_score` (`pass`) vs `score < min_score` (`fail`), or `inconclusive` when `score` is `null`. Explicit `"error"`, `"inconclusive"`, or `"skipped"` statuses are preserved.
+- `expose_fields` (optional non-empty array of dot-paths): only valid when `scope: "pairwise"`. Explicitly exposes additional fields from each arm's `result` under `candidateA.extra` / `candidateB.extra` (prototype segments rejected).
 - `config` (optional plain object, default `{}`)
 - `env` (optional object of string values)
 
@@ -121,7 +122,7 @@ Delegates evaluation (e.g. trajectory inspection, LLM-as-judge, pairwise prefere
 
 #### Stdin payload (`pairwise`)
 
-Candidates are passed in neutral `candidateA` and `candidateB` slots with `name` and `variant` stripped from `result` to avoid leaking identity during blind judging:
+Candidates are passed in neutral `candidateA` and `candidateB` slots using an explicit whitelist (`finalText`, `status`, sanitized `workspaceDiff`, sanitized `evaluators` with `id`/`type`/`required`/`verdict`, plus optional `extra` from `expose_fields`). Fields such as `name`, `variant`, `cwd`, `id`, `parent`, `model`, `replay`, `store`, `provenance`, and evaluator `evidence` are omitted by default to prevent identity leakage during blind judging:
 
 ```json
 {
@@ -130,8 +131,18 @@ Candidates are passed in neutral `candidateA` and `candidateB` slots with `name`
   "task": "fix-login-bug",
   "specDir": "/path/to/spec",
   "evaluator": { "id": "ab-judge", "config": {} },
-  "candidateA": { "result": {}, "workspaceDiff": null, "evaluation": {} },
-  "candidateB": { "result": {}, "workspaceDiff": null, "evaluation": {} }
+  "candidateA": {
+    "finalText": "...",
+    "status": "completed",
+    "workspaceDiff": null,
+    "evaluators": [{ "id": "unit-tests", "type": "command", "required": true, "verdict": {} }]
+  },
+  "candidateB": {
+    "finalText": "...",
+    "status": "completed",
+    "workspaceDiff": null,
+    "evaluators": [{ "id": "unit-tests", "type": "command", "required": true, "verdict": {} }]
+  }
 }
 ```
 
@@ -199,10 +210,13 @@ Returns `schemaVersion: 1`, `action: "evaluate"`, `task`, `verdict`, `evaluators
 
 ### `compare`
 
-Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when present, otherwise `arms[0]`.
+Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when specified (throwing an error if the named arm does not exist), otherwise `arms[0]`.
 
-Returns `schemaVersion: 1`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
+Returns `schemaVersion: 1`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
 
+- `admissionVerdict`: aggregates both single-arm evaluators and pairwise evaluators for that treatment arm. Top-level `verdict` and `gateChange` are derived from `admissionVerdict`, so a failing `required: true` pairwise check always blocks admission.
 - `gateChange`: `"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
-- `pareto.relation`: `"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"` computed strictly over evaluated dimensions (`verdict.status`, each evaluator's status and finite numeric score, and `pairwise:<id>` winners). Raw resource metrics remain in `resourceDeltas` without assumed directionality.
+- `pareto`: computed strictly over evaluated dimensions (`verdict.status`, each evaluator's status and numeric score, and `pairwise:<id>` winners). Raw resource metrics remain in `resourceDeltas` without assumed directionality.
+  - `relation`: `"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`. Returns `"incomparable"` whenever unknown dimensions exist without a confirmed tradeoff (so missing metrics never produce a false `"dominates"`).
+  - `observedRelation`: comparison across only the observed dimensions.
 - `resourceDeltas`: numeric diffs (`treatment - baseline`, or `null` if either side is non-finite) for `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `durationMs`, and `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}`.

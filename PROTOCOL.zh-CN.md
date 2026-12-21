@@ -91,8 +91,9 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 - `command`（必填）：非空字符串或非空字符串数组
 - `timeout_ms`（可选整数 `1..3600000`，默认 `120000`）
 - `scope`（可选）：`"single"`（默认）或 `"pairwise"`
-- `swap_order`（可选布尔值，默认 `false`）：仅在 `scope: "pairwise"` 时有效。会用中性的 `candidateA` / `candidateB` 槽位先后执行 `(baseline, treatment)` 与 `(treatment, baseline)`；若两次结论冲突，返回 `status: "inconclusive"` 与 `winner: "tie"`。
+- `swap_order`（可选布尔值，默认 `false`）：仅在 `scope: "pairwise"` 时有效。会用中性的 `candidateA` / `candidateB` 槽位先后执行 `(baseline, treatment)` 与 `(treatment, baseline)`；要求胜负与 `verdict.status` 同时一致（任一次为 `inconclusive`/`skipped` 也判为 `inconclusive`、`winner: "tie"`），并在 `evidence` 记录 `winnerConsistent`、`statusConsistent` 与 `scoreDelta`。
 - `min_score`（可选有限数值）：仅在 `scope: "single"` 时有效。允许外部程序省略 `status`，由内核按 `score >= min_score`（`pass`）与 `score < min_score`（`fail`）判定，`score` 为 `null` 时返回 `inconclusive`；显式返回的 `"error"`、`"inconclusive"`、`"skipped"` 会被保留。
+- `expose_fields`（可选非空点分路径数组）：仅在 `scope: "pairwise"` 时有效。用于显式放行 `result` 中的额外字段，挂载到 `candidateA.extra` / `candidateB.extra`（禁止原型链路径段）。
 - `config`（可选对象，默认 `{}`）
 - `env`（可选字符串键值对象）
 
@@ -121,7 +122,7 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 
 #### Stdin 载荷（`pairwise`）
 
-为支持盲测去位置偏置，候选方案以中性的 `candidateA` / `candidateB` 槽位传入，并自动剥离 `result` 中的 `name` 与 `variant`：
+为防止身份泄露，盲测候选方案采用显式白名单结构传入中性的 `candidateA` / `candidateB` 槽位（仅包含 `finalText`、`status`、脱敏后的 `workspaceDiff`、仅含 `id`/`type`/`required`/`verdict` 的 `evaluators`，以及通过 `expose_fields` 显式放行的 `extra`）。默认不透传 `name`、`variant`、`cwd`、`id`、`parent`、`model`、`replay`、`store`、`provenance` 及评测器 `evidence`：
 
 ```json
 {
@@ -130,8 +131,18 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
   "task": "fix-login-bug",
   "specDir": "/path/to/spec",
   "evaluator": { "id": "ab-judge", "config": {} },
-  "candidateA": { "result": {}, "workspaceDiff": null, "evaluation": {} },
-  "candidateB": { "result": {}, "workspaceDiff": null, "evaluation": {} }
+  "candidateA": {
+    "finalText": "...",
+    "status": "completed",
+    "workspaceDiff": null,
+    "evaluators": [{ "id": "unit-tests", "type": "command", "required": true, "verdict": {} }]
+  },
+  "candidateB": {
+    "finalText": "...",
+    "status": "completed",
+    "workspaceDiff": null,
+    "evaluators": [{ "id": "unit-tests", "type": "command", "required": true, "verdict": {} }]
+  }
 }
 ```
 
@@ -199,10 +210,13 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 
 ### `compare`
 
-直接兼容 `dsh-replay compare` 输出的扁平 arm 结构，也兼容 `{ name, result, workspaceDiff? }` 结构。优先使用 `comparison.baseline`，否则以 `arms[0]` 为基线。
+直接兼容 `dsh-replay compare` 输出的扁平 arm 结构，也兼容 `{ name, result, workspaceDiff? }` 结构。若显式传入 `comparison.baseline` 则严格校验该名称存在（不存在时直接报错）；未传时默认以 `arms[0]` 为基线。
 
-返回 `schemaVersion: 1`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、`verdict`、`evaluators`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
+返回 `schemaVersion: 1`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、`verdict`、`evaluators`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
 
+- `admissionVerdict`：综合聚合该候选臂的 single-arm 与 pairwise 评测器；顶层 `verdict` 与 `gateChange` 均基于 `admissionVerdict` 计算，确保 `required: true` 的 pairwise 失败会可靠拦截准入。
 - `gateChange`：`"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
-- `pareto.relation`：`"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`，仅基于评测维度（`verdict.status`、各评测器的状态与有限数值分数，以及 `pairwise:<id>` 的胜负）计算，不对原始资源指标擅自假设优劣方向。
+- `pareto`：仅基于评测维度（`verdict.status`、各评测器的状态与数值分数，以及 `pairwise:<id>` 的胜负）计算，不对原始资源指标擅自假设优劣方向。
+  - `relation`：`"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`。当存在未知维度且未出现明确权衡时返回 `"incomparable"`，避免将缺失指标误判为 `"dominates"`。
+  - `observedRelation`：仅基于已知维度的支配关系。
 - `resourceDeltas`：`steps`、`modelCalls`、`toolCalls`、`toolErrors`、`durationMs` 及 `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}` 的差值（`treatment - baseline`，任一侧非有限值时为 `null`）。
