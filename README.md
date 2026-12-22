@@ -78,6 +78,11 @@ dsh-eval compare --result comparison.json --spec evaluation.yaml
 # Or pipe directly from dsh-replay:
 dsh-replay compare --id "$ID" --event "$CUT" --inject "Answer concisely." \
   | dsh-eval compare --result - --spec evaluation.yaml
+
+# Repeat reliability (Wilson 95% CI, sd/MAD), task-paired exact McNemar & noise gates:
+dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer concisely." --repeats 5 \
+  | dsh-eval compare --result - --spec evaluation.yaml \
+  | dsh-eval aggregate --result - --config aggregate.yaml
 ```
 
 ## Verdict format

@@ -1,5 +1,5 @@
 import { resolveWorkspaceDiff } from './diff.mjs'
-import { aggregateVerdict, evaluateRun, getByPath, runExternalEvaluator } from './evaluators.mjs'
+import { aggregateVerdict, evaluateRun, extractResources, getByPath, runExternalEvaluator } from './evaluators.mjs'
 
 const RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
 const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
@@ -12,14 +12,17 @@ function normalizeArm(rawArm, index) {
   if (!rawArm || typeof rawArm !== 'object' || Array.isArray(rawArm))
     throw new Error(`Invalid arms[${index}]: expected object`)
   const name = typeof rawArm.name === 'string' && rawArm.name ? rawArm.name : `arm-${index}`
-  if (rawArm.result && typeof rawArm.result === 'object' && !Array.isArray(rawArm.result)) {
-    const result = {
-      ...rawArm.result,
-      ...(rawArm.workspaceDiff && !rawArm.result.workspaceDiff && { workspaceDiff: rawArm.workspaceDiff })
-    }
-    return { name, result }
-  }
-  return { name, result: rawArm }
+  const rawResult = rawArm.result && typeof rawArm.result === 'object' && !Array.isArray(rawArm.result)
+    ? {
+        ...rawArm.result,
+        ...(rawArm.workspaceDiff && !rawArm.result.workspaceDiff && { workspaceDiff: rawArm.workspaceDiff })
+      }
+    : rawArm
+  const rawGroup = rawArm.group ?? rawResult.group
+  const group = typeof rawGroup === 'string' && rawGroup.trim() ? rawGroup : undefined
+  const rawRepeat = rawArm.repeat ?? rawResult.repeat
+  const repeat = Number.isSafeInteger(rawRepeat) && rawRepeat >= 1 ? rawRepeat : undefined
+  return { name, ...(group && { group }), ...(repeat !== undefined && { repeat }), result: rawResult }
 }
 
 function computeGateChange(baseStatus, treatStatus) {
@@ -314,6 +317,8 @@ export function compareArms(comparisonInput, loadedSpec) {
     }
     return {
       name: entry.name,
+      ...(entry.group && { group: entry.group }),
+      ...(entry.repeat !== undefined && { repeat: entry.repeat }),
       result: entry.result,
       workspaceDiff,
       evaluation: evaluateRun(entry.result, loadedSpec)
@@ -406,8 +411,11 @@ export function compareArms(comparisonInput, loadedSpec) {
     verdict: { status: verdictStatus, score: null, explain },
     arms: armRecords.map(r => ({
       name: r.name,
+      ...(r.group && { group: r.group }),
+      ...(r.repeat !== undefined && { repeat: r.repeat }),
       verdict: r.evaluation.verdict,
       evaluators: r.evaluation.evaluators,
+      resources: extractResources(r.result),
       resultStatus: r.result?.status ?? null,
       resultId: r.result?.id ?? null
     })),

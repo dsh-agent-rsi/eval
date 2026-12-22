@@ -15,15 +15,17 @@ printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"
 | `validate` | `spec` | Validates an evaluation spec (YAML or JSON) without executing evaluators |
 | `evaluate` | `result`, `spec` | Evaluates one replay `run` result against all single-scope evaluators |
 | `compare` | `result`, `spec` | Evaluates every arm in a replay `compare` result, computes deltas/Pareto, and runs pairwise evaluators |
+| `aggregate` | `result` (`config` optional) | Offline statistical aggregation across repeats and tasks: Wilson 95% CI, dispersion (`sd`, scaled `MAD`, `IQR`), exact one-sided McNemar, and noise/reliability gates |
 
 - CLI flags:
   - `dsh-eval validate --spec <FILE>`
   - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE>`
   - `dsh-eval compare --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval --json` (reads one JSON request from stdin; `result` and `spec` may be file paths or inline objects)
+  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>]`
+  - `dsh-eval --json` (reads one JSON request from stdin; `result`, `spec`, and `config` may be file paths or inline objects)
   - `dsh-eval --version` / `-v`
   - `dsh-eval --help` / `-h`
-- `--result -` reads the result JSON from stdin.
+- `--result -` reads the result JSON from stdin (`aggregate` accepts either an object or a JSON array of `compare` results).
 
 ## Spec Schema (v1)
 
@@ -208,13 +210,13 @@ Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "validate
 
 ### `evaluate`
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), `resources` (normalized numeric resource/usage snapshot, non-finite values as `null`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
 
 ### `compare`
 
 Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when specified (throwing an error if the named arm does not exist), otherwise `arms[0]`.
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, optional `group`/`repeat` preserved from `dsh-replay compare --repeats`, `verdict`, `evaluators`, `resources`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
 
 - `admissionVerdict`: aggregates both single-arm evaluators and pairwise evaluators for that treatment arm. Top-level `verdict` follows `baseline` and `admissionVerdict` (and `gateChange` is derived from `admissionVerdict`), so a failing `required: true` pairwise check always blocks admission while an advisory (`required: false`) pairwise error does not override an admitted `pass`.
 - `gateChange`: `"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
@@ -222,3 +224,48 @@ Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"
   - `relation`: `"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`. Returns `"incomparable"` whenever unknown dimensions exist without a confirmed tradeoff (so missing metrics never produce a false `"dominates"`).
   - `observedRelation`: comparison across only the observed dimensions.
 - `resourceDeltas`: numeric diffs (`treatment - baseline`, or `null` if either side is non-finite) for `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `durationMs`, and `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}`.
+
+### `aggregate`
+
+Offline statistical aggregation across repeated samples and/or multiple tasks. Accepts:
+
+1. A single `eval compare` JSON object (e.g. from `dsh-replay compare --repeats 5`)
+2. An array of `eval compare` JSON objects (`N` tasks)
+3. `{ tasks: [...], baseline? }` where each entry is an `eval compare` object (optional `taskId`)
+4. `{ runs: [...], baseline? }` where each entry is an `eval evaluate` object (grouped by `task` → `group`)
+
+Optional YAML/JSON config (`version: 1`, unknown keys rejected):
+
+```yaml
+version: 1
+baseline: baseline
+task_pass_rule: all   # all | majority | any
+
+mcnemar:
+  alpha: 0.05
+  required: true
+
+noise_gates:
+  - id: quality-gain
+    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field>
+    direction: higher       # higher | lower
+    estimator: mad          # mad | sd | se
+    multiplier: 2
+    min_delta: 0.05         # zero-variance floor
+    min_repeats: 3
+    required: true
+
+reliability_gates:
+  - id: stability
+    min_pass_rate: 0.8
+    min_wilson_low: 0.5
+    require_no_flaky: false
+    min_repeats: 3
+    required: false
+```
+
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "aggregate"`, `baseline`, `taskCount`, `taskPassRule`, `verdict`, `groups` (per-group `binary` with `passRate`, `strictPassRate`, `passAll`, `flaky`, `wilson95`, `taskBinary`, `scores`, `resources`, and `perTask` breakdown with `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`), `comparisons` (per treatment group vs baseline: `verdict`, task-level `mcnemar` with exact one-sided `pValue`, `underpowered`, `significant`, `status`, and evaluated `gates`), and `provenance` (`configHash`, `configPath`, `durationMs`).
+
+- Exact one-sided McNemar operates strictly on **task-level paired outcomes** (`b` = fail→pass, `c` = pass→fail), never flattening repeats within a task (avoiding pseudo-replication). At `alpha = 0.05`, `minDiscordantForAlpha` is `5` (`1/32 = 0.03125`); when `c > b` status is `"fail"`, when `pValue <= alpha && b > c` status is `"pass"`, when underpowered status is `"inconclusive"`, otherwise `"fail"`.
+- Noise gates enforce `improvement >= max(min_delta, multiplier * noise)` and return `"inconclusive"` when either group has fewer than `min_repeats` finite samples.
+- Single-group A/A inputs return `comparisons: []` with full reliability and dispersion stats (and evaluate any configured `reliability_gates` against that group).

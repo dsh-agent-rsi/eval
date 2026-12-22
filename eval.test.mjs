@@ -6,14 +6,22 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import {
+  aggregateResults,
   aggregateVerdict,
   compareArms,
+  evaluateNoiseGate,
   evaluateRun,
+  exactOneSidedMcNemar,
   getByPath,
+  loadAggregateConfig,
   loadSpec,
   matchGlob,
   resolveWorkspaceDiff,
-  validateSpec
+  summarizeBinary,
+  summarizeNumeric,
+  validateAggregateConfig,
+  validateSpec,
+  wilsonInterval
 } from './index.mjs'
 
 const cliPath = fileURLToPath(new URL('./cli.mjs', import.meta.url))
@@ -974,5 +982,245 @@ test('regression: pairwise run_if_status, blind verdict.explain stripping, and a
     assert.equal(reqOut.verdict.status, 'error')
   })
 })
+
+test('stats: Wilson interval, binary/numeric summaries, exact one-sided McNemar, and noise gates', () => {
+  // Wilson interval stays non-degenerate at 0/5 and 5/5
+  const w0 = wilsonInterval(0, 5)
+  assert.equal(w0.low, 0)
+  assert.ok(w0.high > 0.4 && w0.high < 0.5)
+  const w5 = wilsonInterval(5, 5)
+  assert.equal(w5.high, 1)
+  assert.ok(w5.low > 0.5 && w5.low < 0.6)
+  assert.equal(wilsonInterval(0, 0), null)
+
+  // Binary summary separates error/inconclusive from decisive passRate
+  const bin = summarizeBinary(['pass', 'pass', 'fail', 'error'])
+  assert.equal(bin.total, 4)
+  assert.equal(bin.decisive, 3)
+  assert.ok(Math.abs(bin.passRate - 2 / 3) < 1e-9)
+  assert.equal(bin.strictPassRate, 0.5)
+  assert.equal(bin.flaky, true)
+  assert.equal(bin.passAll, false)
+
+  // Numeric summary handles missing values and outlier-robust MAD
+  const single = summarizeNumeric([42, null, undefined])
+  assert.equal(single.n, 1)
+  assert.equal(single.missing, 2)
+  assert.equal(single.sd, null)
+  assert.equal(single.mad, null)
+  const num = summarizeNumeric([10, 10, 11, 9, 100])
+  assert.equal(num.n, 5)
+  assert.equal(num.median, 10)
+  assert.ok(num.mad < 2)
+  assert.ok(num.sd > 35)
+
+  // Exact one-sided McNemar boundaries
+  const p5 = exactOneSidedMcNemar(5, 0, { alpha: 0.05 })
+  assert.ok(Math.abs(p5.pValue - 1 / 32) < 1e-12)
+  assert.equal(p5.significant, true)
+  assert.equal(p5.status, 'pass')
+  assert.equal(p5.minDiscordantForAlpha, 5)
+
+  const p4 = exactOneSidedMcNemar(4, 0, { alpha: 0.05 })
+  assert.ok(Math.abs(p4.pValue - 1 / 16) < 1e-12)
+  assert.equal(p4.underpowered, true)
+  assert.equal(p4.status, 'inconclusive')
+
+  const p71 = exactOneSidedMcNemar(7, 1, { alpha: 0.05 })
+  assert.ok(Math.abs(p71.pValue - 9 / 256) < 1e-12)
+  assert.equal(p71.status, 'pass')
+
+  const p61 = exactOneSidedMcNemar(6, 1, { alpha: 0.05 })
+  assert.ok(Math.abs(p61.pValue - 8 / 128) < 1e-12)
+  assert.equal(p61.underpowered, false)
+  assert.equal(p61.status, 'fail')
+
+  // Regressions (c > b) always fail even when discordant is small
+  assert.equal(exactOneSidedMcNemar(0, 3, { alpha: 0.05 }).status, 'fail')
+  const p00 = exactOneSidedMcNemar(0, 0, { alpha: 0.05 })
+  assert.equal(p00.pValue, 1)
+  assert.equal(p00.status, 'inconclusive')
+
+  // Large discordant count must not overflow
+  const pLarge = exactOneSidedMcNemar(100, 50, { alpha: 0.05 })
+  assert.equal(Number.isFinite(pLarge.pValue), true)
+  assert.ok(pLarge.pValue < 0.0001)
+  assert.equal(pLarge.status, 'pass')
+
+  // Noise gates: MAD/SD/SE, direction higher/lower, min_delta floor, min_repeats guard
+  const baseNoisy = summarizeNumeric([0.48, 0.50, 0.52, 0.50])
+  const smallGain = summarizeNumeric([0.50, 0.52, 0.54, 0.52])
+  const bigGain = summarizeNumeric([0.68, 0.70, 0.72, 0.70])
+  const ngSmall = evaluateNoiseGate(baseNoisy, smallGain, { id: 'g', metric: 'verdict.score', direction: 'higher', estimator: 'mad', multiplier: 2, min_repeats: 3 })
+  assert.equal(ngSmall.verdict.status, 'fail')
+  const ngBig = evaluateNoiseGate(baseNoisy, bigGain, { id: 'g', metric: 'verdict.score', direction: 'higher', estimator: 'mad', multiplier: 2, min_repeats: 3 })
+  assert.equal(ngBig.verdict.status, 'pass')
+  assert.equal(evaluateNoiseGate(summarizeNumeric([100, 100, 100]), summarizeNumeric([90, 90, 90]), {
+    id: 'tok', metric: 'resources.usage.outputTokens', direction: 'lower', estimator: 'sd', multiplier: 2, min_delta: 20, min_repeats: 3
+  }).verdict.status, 'fail')
+  assert.equal(evaluateNoiseGate(summarizeNumeric([100, 105, 110]), summarizeNumeric([90, 92, 95]), {
+    id: 'tok-se', metric: 'resources.usage.outputTokens', direction: 'lower', estimator: 'se', multiplier: 1.5, min_repeats: 3
+  }).verdict.status, 'pass')
+  assert.equal(evaluateNoiseGate(summarizeNumeric([0.5, 0.6]), summarizeNumeric([0.9, 0.9]), {
+    id: 'low-n', metric: 'verdict.score', direction: 'higher', min_repeats: 3
+  }).verdict.status, 'inconclusive')
+})
+
+test('aggregate: preserves replay v0.1.4 group/repeat/resources, prevents pseudo-replication, and evaluates multi-task gates', () => {
+  // 1. compareArms preserves group/repeat/resources and keeps blind pairwise isolated
+  withTempDir(dir => {
+    const spy = join(dir, 'blind-spy.mjs')
+    writeFileSync(spy, `
+      import { readFileSync } from 'node:fs'
+      const req = JSON.parse(readFileSync(0, 'utf8'))
+      const leaked = ['group', 'repeat', 'resources'].some(k => Object.hasOwn(req.candidateA, k) || Object.hasOwn(req.candidateB, k))
+      console.log(JSON.stringify({ status: leaked ? 'error' : 'pass', winner: 'tie', explain: leaked ? 'leaked' : 'ok' }))
+    `, 'utf8')
+    const spec = loadSpec({
+      version: 1,
+      task: 't-single',
+      evaluators: [
+        { id: 'ok', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'pw', type: 'external', scope: 'pairwise', command: [process.execPath, spy] }
+      ]
+    })
+    const cmp = compareArms({
+      arms: [
+        { name: 'baseline-1', group: 'baseline', repeat: 1, status: 'incomplete', usage: { outputTokens: 100 } },
+        { name: 'baseline-2', group: 'baseline', repeat: 2, status: 'incomplete', usage: { outputTokens: 110 } },
+        { name: 'baseline-3', group: 'baseline', repeat: 3, status: 'incomplete', usage: { outputTokens: 105 } },
+        { name: 'variant-1', group: 'variant', repeat: 1, status: 'completed', usage: { outputTokens: 60 } },
+        { name: 'variant-2', group: 'variant', repeat: 2, status: 'completed', usage: { outputTokens: 62 } },
+        { name: 'variant-3', group: 'variant', repeat: 3, status: 'completed', usage: { outputTokens: 58 } }
+      ]
+    }, spec)
+    assert.equal(cmp.arms[0].group, 'baseline')
+    assert.equal(cmp.arms[0].repeat, 1)
+    assert.equal(cmp.arms[0].resources.usage.outputTokens, 100)
+    assert.equal(cmp.comparisons[0].pairwise[0].verdict.status, 'pass')
+
+    // 5 repeats on 1 task MUST be 1 paired task in McNemar (b=1, c=0 -> underpowered inconclusive), NOT 5 pairs!
+    const aggOne = aggregateResults(cmp, loadAggregateConfig({
+      version: 1,
+      mcnemar: { alpha: 0.05, required: true }
+    }))
+    assert.equal(aggOne.taskCount, 1)
+    assert.equal(aggOne.comparisons[0].mcnemar.pairedTasks, 1)
+    assert.equal(aggOne.comparisons[0].mcnemar.b, 1)
+    assert.equal(aggOne.comparisons[0].mcnemar.c, 0)
+    assert.equal(aggOne.comparisons[0].mcnemar.status, 'inconclusive')
+    assert.equal(aggOne.verdict.status, 'inconclusive')
+  })
+
+  // 2. Pure A/A single-group aggregate
+  const aa = aggregateResults({
+    action: 'compare',
+    task: 'aa-task',
+    baseline: 'baseline-1',
+    arms: [
+      { name: 'baseline-1', group: 'baseline', repeat: 1, verdict: { status: 'pass', score: 1 }, resources: { usage: { outputTokens: 100 } } },
+      { name: 'baseline-2', group: 'baseline', repeat: 2, verdict: { status: 'fail', score: 0 }, resources: { usage: { outputTokens: 120 } } },
+      { name: 'baseline-3', group: 'baseline', repeat: 3, verdict: { status: 'pass', score: 1 }, resources: { usage: { outputTokens: 110 } } }
+    ]
+  }, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'no-flake', require_no_flaky: true, min_repeats: 3, required: true }]
+  }))
+  assert.equal(aa.comparisons.length, 0)
+  assert.equal(aa.groups.baseline.binary.flaky, true)
+  assert.equal(aa.verdict.status, 'fail')
+
+  // 3. Multi-task benchmark (6 tasks x 3 repeats) with task_pass_rule, McNemar, noise_gate, reliability_gate
+  const makeTask = (taskId, bStatuses, vStatuses, bToks, vToks) => ({
+    action: 'compare',
+    task: taskId,
+    baseline: `${taskId}-b1`,
+    arms: [
+      ...bStatuses.map((s, i) => ({
+        name: `${taskId}-b${i + 1}`, group: 'baseline', repeat: i + 1,
+        verdict: { status: s, score: s === 'pass' ? 1 : 0 },
+        resources: { usage: { outputTokens: bToks[i] } }
+      })),
+      ...vStatuses.map((s, i) => ({
+        name: `${taskId}-v${i + 1}`, group: 'variant', repeat: i + 1,
+        verdict: { status: s, score: s === 'pass' ? 1 : 0 },
+        resources: { usage: { outputTokens: vToks[i] } }
+      }))
+    ]
+  })
+  const suite = [
+    // 5 tasks where baseline fails and variant passes (under rule=all)
+    ...[1, 2, 3, 4, 5].map(i => makeTask(`t${i}`, ['pass', 'fail', 'pass'], ['pass', 'pass', 'pass'], [100, 102, 98], [50, 52, 48])),
+    // 1 task both pass
+    makeTask('t6', ['pass', 'pass', 'pass'], ['pass', 'pass', 'pass'], [100, 101, 99], [50, 51, 49])
+  ]
+  const cfg = loadAggregateConfig({
+    version: 1,
+    baseline: 'baseline',
+    task_pass_rule: 'all',
+    mcnemar: { alpha: 0.05, required: true },
+    noise_gates: [{ id: 'tokens', metric: 'resources.usage.outputTokens', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, required: true }],
+    reliability_gates: [{ id: 'rel', min_pass_rate: 0.95, min_wilson_low: 0.8, require_no_flaky: true, min_repeats: 10, required: true }]
+  })
+  const aggAll = aggregateResults(suite, cfg)
+  assert.equal(aggAll.taskCount, 6)
+  assert.equal(aggAll.comparisons[0].mcnemar.b, 5)
+  assert.equal(aggAll.comparisons[0].mcnemar.c, 0)
+  assert.equal(aggAll.comparisons[0].mcnemar.bothPass, 1)
+  assert.equal(aggAll.comparisons[0].mcnemar.status, 'pass')
+  assert.equal(aggAll.verdict.status, 'pass')
+
+  // Under rule=majority, tasks t1..t5 have baseline 2/3 pass -> b=0, bothPass=6 -> inconclusive
+  const aggMaj = aggregateResults(suite, loadAggregateConfig({ version: 1, task_pass_rule: 'majority', mcnemar: { required: true } }))
+  assert.equal(aggMaj.comparisons[0].mcnemar.b, 0)
+  assert.equal(aggMaj.comparisons[0].mcnemar.bothPass, 6)
+  assert.equal(aggMaj.verdict.status, 'inconclusive')
+
+  // Nonexistent explicit baseline throws
+  assert.throws(() => aggregateResults(suite, loadAggregateConfig({ version: 1, baseline: 'ghost' })), /not found/)
+  assert.throws(() => aggregateResults({ baseline: 'ghost', tasks: suite }), /not found/)
+  assert.throws(() => aggregateResults([suite[0], suite[0]]), /Duplicate taskId/)
+  assert.throws(() => validateAggregateConfig({ version: 1, extra: 1 }), /Unknown aggregate config key/)
+  assert.throws(() => validateAggregateConfig({ version: 1, reliability_gates: [{ id: 'empty' }] }), /at least one/)
+})
+
+test('CLI supports aggregate with piped array, optional YAML config, and --json', () => {
+  withTempDir(dir => {
+    const cfgFile = join(dir, 'agg.yaml')
+    writeFileSync(cfgFile, [
+      'version: 1',
+      'mcnemar:',
+      '  alpha: 0.05',
+      '  required: true'
+    ].join('\n'), 'utf8')
+    const tasks = [1, 2, 3, 4, 5].map(i => ({
+      action: 'compare',
+      task: `task-${i}`,
+      baseline: 'baseline',
+      arms: [
+        { name: 'baseline', verdict: { status: 'fail', score: 0 } },
+        { name: 'variant', verdict: { status: 'pass', score: 1 } }
+      ]
+    }))
+    const res = runCli(['aggregate', '--result', '-', '--config', cfgFile], { input: JSON.stringify(tasks) })
+    assert.equal(res.status, 0, res.stdout)
+    const parsed = JSON.parse(res.stdout)
+    assert.equal(parsed.producer, 'dsh-agent-rsi/eval')
+    assert.equal(parsed.action, 'aggregate')
+    assert.equal(parsed.verdict.status, 'pass')
+    assert.equal(parsed.comparisons[0].mcnemar.b, 5)
+    assert.ok(parsed.provenance.configHash)
+
+    // Without config via --json
+    const noCfg = runCli(['--json'], {
+      input: JSON.stringify({ action: 'aggregate', result: { runs: [{ task: 't', group: 'a', verdict: { status: 'pass', score: 1 } }] } })
+    })
+    assert.equal(noCfg.status, 0, noCfg.stdout)
+    const parsedNoCfg = JSON.parse(noCfg.stdout)
+    assert.equal(parsedNoCfg.verdict.status, 'pass')
+    assert.equal(parsedNoCfg.provenance.configHash, null)
+  })
+})
+
 
 

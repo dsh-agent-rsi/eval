@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { aggregateResults, loadAggregateConfig } from './aggregate.mjs'
 import { compareArms } from './compare.mjs'
 import { evaluateRun } from './evaluators.mjs'
 import { loadSpec } from './spec.mjs'
@@ -11,12 +12,14 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 const actions = {
   evaluate: ['result', 'spec'],
   compare: ['result', 'spec'],
+  aggregate: ['result', 'config'],
   validate: ['spec']
 }
 
 const help = `dsh-eval (dsh-rsi-eval) ${pkg.version}
   evaluate --result (<FILE> | -) --spec <FILE>
   compare --result (<FILE> | -) --spec <FILE>
+  aggregate --result (<FILE> | -) [--config <FILE>]
   validate --spec <FILE>
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
@@ -31,17 +34,17 @@ function samePath(a, b) {
   return norm(a) === norm(b)
 }
 
-function readJsonInput(source) {
-  if (source && typeof source === 'object' && !Array.isArray(source)) return source
+function readJsonInput(source, { allowArray = false } = {}) {
+  if (source && typeof source === 'object' && (allowArray || !Array.isArray(source))) return source
   if (typeof source !== 'string' || !source.trim())
-    throw new Error('Expected result file path, "-", or JSON object')
+    throw new Error(`Expected result file path, "-", or JSON ${allowArray ? 'object/array' : 'object'}`)
   const raw = source === '-'
     ? readFileSync(0, 'utf8')
     : readFileSync(resolve(source), 'utf8')
   try {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''))
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-      throw new Error('Root JSON value must be an object')
+    if (!parsed || typeof parsed !== 'object' || (!allowArray && Array.isArray(parsed)))
+      throw new Error(`Root JSON value must be ${allowArray ? 'an object or array' : 'an object'}`)
     return parsed
   } catch (err) {
     throw new Error(`Failed to parse JSON result (${source}): ${err.message}`)
@@ -79,6 +82,14 @@ export function invoke(rawInput) {
   for (const key of Object.keys(rest)) {
     if (!allowed.has(key)) throw new Error(`Unknown field "${key}" for action "${action}"`)
   }
+
+  if (action === 'aggregate') {
+    if (rest.result === undefined) throw new Error('Missing required field "result" for action "aggregate"')
+    const result = readJsonInput(rest.result, { allowArray: true })
+    const loadedConfig = rest.config !== undefined ? loadAggregateConfig(rest.config) : null
+    return aggregateResults(result, loadedConfig)
+  }
+
   if (rest.spec === undefined) throw new Error(`Missing required field "spec" for action "${action}"`)
   const loadedSpec = loadSpec(rest.spec)
 

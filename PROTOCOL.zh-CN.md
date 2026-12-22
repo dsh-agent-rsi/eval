@@ -15,15 +15,17 @@ printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"
 | `validate` | `spec` | 仅校验评测配置（YAML 或 JSON），不执行任何评测器 |
 | `evaluate` | `result`, `spec` | 用所有单臂（single）评测器评测一条 replay `run` 结果 |
 | `compare` | `result`, `spec` | 评测 replay `compare` 中的每个分支，计算差值、帕累托关系及 pairwise 评测 |
+| `aggregate` | `result`（`config` 可选） | 跨重复采样与跨任务的离线统计聚合：Wilson 95% 置信区间、离散度（`sd`、缩放 `MAD`、`IQR`）、精确单侧 McNemar 检验及 noise / 可靠性门控 |
 
 - CLI 参数：
   - `dsh-eval validate --spec <FILE>`
   - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE>`
   - `dsh-eval compare --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval --json`（从 stdin 读取 JSON 请求；`result` 与 `spec` 既可以是文件路径，也可以是内联对象）
+  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>]`
+  - `dsh-eval --json`（从 stdin 读取 JSON 请求；`result`、`spec` 与 `config` 既可以是文件路径，也可以是内联对象）
   - `dsh-eval --version` / `-v`
   - `dsh-eval --help` / `-h`
-- `--result -` 表示从 stdin 读取结果 JSON。
+- `--result -` 表示从 stdin 读取结果 JSON（`aggregate` 同时支持 JSON 对象与 `compare` 结果数组）。
 
 ## 评测配置 Schema（v1）
 
@@ -208,13 +210,13 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 
 ### `evaluate`
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "evaluate"`、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "evaluate"`、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）、`resources`（规范化数值资源/Token 快照，非有限值为 `null`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
 
 ### `compare`
 
 直接兼容 `dsh-replay compare` 输出的扁平 arm 结构，也兼容 `{ name, result, workspaceDiff? }` 结构。若显式传入 `comparison.baseline` 则严格校验该名称存在（不存在时直接报错）；未传时默认以 `arms[0]` 为基线。
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、`verdict`、`evaluators`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、从 `dsh-replay compare --repeats` 保留的可选 `group`/`repeat`、`verdict`、`evaluators`、`resources`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
 
 - `admissionVerdict`：综合聚合该候选臂的 single-arm 与 pairwise 评测器。顶层 `verdict` 统一按 `baseline` 与 `admissionVerdict` 聚合（`gateChange` 也基于 `admissionVerdict`），确保 `required: true` 的 pairwise 失败会可靠拦截准入，而非强制（`required: false`）的 pairwise 报错不会把已通过准入的结果拉成 `error`。
 - `gateChange`：`"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
@@ -222,3 +224,48 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
   - `relation`：`"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`。当存在未知维度且未出现明确权衡时返回 `"incomparable"`，避免将缺失指标误判为 `"dominates"`。
   - `observedRelation`：仅基于已知维度的支配关系。
 - `resourceDeltas`：`steps`、`modelCalls`、`toolCalls`、`toolErrors`、`durationMs` 及 `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}` 的差值（`treatment - baseline`，任一侧非有限值时为 `null`）。
+
+### `aggregate`
+
+对多 repeat 采样和/或多任务结果进行离线统计聚合，支持 4 种输入：
+
+1. 单个 `eval compare` JSON 对象（例如直接来自 `dsh-replay compare --repeats 5`）
+2. `eval compare` JSON 对象数组（`N` 个任务）
+3. `{ tasks: [...], baseline? }`（每项为 `eval compare` 对象，可选 `taskId`）
+4. `{ runs: [...], baseline? }`（每项为 `eval evaluate` 对象，按 `task` → `group` 分组）
+
+可选 YAML/JSON 配置（`version: 1`，拒绝未知字段）：
+
+```yaml
+version: 1
+baseline: baseline
+task_pass_rule: all   # all | majority | any
+
+mcnemar:
+  alpha: 0.05
+  required: true
+
+noise_gates:
+  - id: quality-gain
+    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field>
+    direction: higher       # higher | lower
+    estimator: mad          # mad | sd | se
+    multiplier: 2
+    min_delta: 0.05         # 零方差保护地板值
+    min_repeats: 3
+    required: true
+
+reliability_gates:
+  - id: stability
+    min_pass_rate: 0.8
+    min_wilson_low: 0.5
+    require_no_flaky: false
+    min_repeats: 3
+    required: false
+```
+
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
+
+- 精确单侧 McNemar 检验**严格在任务级配对结果上计算**（`b` = fail→pass，`c` = pass→fail），绝不把同任务内的多次 repeat 拍平（避免伪重复）。在 `alpha = 0.05` 时 `minDiscordantForAlpha` 为 `5`（`1/32 = 0.03125`）；`c > b` 判 `fail`，`pValue <= alpha && b > c` 判 `pass`，分歧对不足判 `inconclusive`，其余判 `fail`。
+- Noise 门控要求 `improvement >= max(min_delta, multiplier * noise)`，任一侧有效样本数小于 `min_repeats` 时返回 `inconclusive`。
+- 单组 A/A 输入返回 `comparisons: []` 与完整的稳定性及波动报告（若配置了 `reliability_gates`，也会针对该组进行校验）。

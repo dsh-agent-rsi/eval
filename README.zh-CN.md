@@ -78,6 +78,11 @@ dsh-eval compare --result comparison.json --spec evaluation.yaml
 # 也可以直接与 dsh-replay 管道串联：
 dsh-replay compare --id "$ID" --event "$CUT" --inject "Answer concisely." \
   | dsh-eval compare --result - --spec evaluation.yaml
+
+# 重复采样波动（Wilson 95% CI、sd/MAD）、跨任务精确单侧 McNemar 与 noise 门控：
+dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer concisely." --repeats 5 \
+  | dsh-eval compare --result - --spec evaluation.yaml \
+  | dsh-eval aggregate --result - --config aggregate.yaml
 ```
 
 ## Verdict 统一结构

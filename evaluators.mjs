@@ -11,6 +11,23 @@ export const PAIRWISE_RAW_WINNERS = Object.freeze(['A', 'B', 'tie'])
 
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 const TAIL_MAX_BYTES = 4096
+const RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
+const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
+
+export function extractResources(result) {
+  const out = {}
+  for (const field of RESOURCE_FIELDS) {
+    const val = result?.[field]
+    out[field] = typeof val === 'number' && Number.isFinite(val) ? val : null
+  }
+  const usage = {}
+  for (const field of USAGE_FIELDS) {
+    const val = result?.usage?.[field]
+    usage[field] = typeof val === 'number' && Number.isFinite(val) ? val : null
+  }
+  out.usage = usage
+  return out
+}
 
 function tailUtf8(text, maxBytes = TAIL_MAX_BYTES) {
   if (!text) return ''
@@ -591,6 +608,7 @@ export function evaluateRun(result, loadedSpec) {
     task: spec.task ?? null,
     verdict,
     evaluators: evaluatorResults,
+    resources: extractResources(result),
     provenance: {
       specHash,
       specPath,

@@ -6,6 +6,7 @@ export {
   PAIRWISE_WINNERS,
   PAIRWISE_RAW_WINNERS,
   getByPath,
+  extractResources,
   aggregateVerdict,
   runMetricEvaluator,
   runDiffEvaluator,
@@ -14,3 +15,18 @@ export {
   evaluateRun
 } from './evaluators.mjs'
 export { compareArms } from './compare.mjs'
+export {
+  wilsonInterval,
+  summarizeBinary,
+  summarizeNumeric,
+  exactOneSidedMcNemar,
+  evaluateNoiseGate
+} from './stats.mjs'
+export {
+  TASK_PASS_RULES,
+  NOISE_ESTIMATORS,
+  NOISE_DIRECTIONS,
+  validateAggregateConfig,
+  loadAggregateConfig,
+  aggregateResults
+} from './aggregate.mjs'
