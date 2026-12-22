@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Pass-through extraction of optional compact `resources.tree` and `resources.subagents` scalar summaries (`count`, `activations`, `maxDepth`, `failed`, `accountingComplete`, `concurrentWriters`) in `evaluate` and `compare`.
+- Optional `resourceDeltas.tree` and `resourceDeltas.subagentCount` in `compare` when either arm reports multi-agent tree/subagent metrics.
+- `aggregate` resource series and `noise_gates` support for `resources.tree.*`, `resources.tree.usage.*`, and `resources.subagents.*` (`count`, `activations`, `maxDepth`, `failed`), preserving `null` values as `inconclusive`.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

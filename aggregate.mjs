@@ -16,6 +16,8 @@ const RELIABILITY_KEYS = new Set(['id', 'min_pass_rate', 'min_wilson_low', 'requ
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
 const RESOURCE_KEYS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
+const TREE_RESOURCE_KEYS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors']
+const SUBAGENT_RESOURCE_KEYS = ['count', 'activations', 'maxDepth', 'failed']
 const USAGE_KEYS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
 
 function isPlainObject(value) {
@@ -226,6 +228,19 @@ function collectResourceSeries(runs) {
   for (const key of USAGE_KEYS) {
     resources[`usage.${key}`] = summarizeNumeric(runs.map(r => r.resources?.usage?.[key]))
   }
+  if (runs.some(r => r.resources?.tree)) {
+    for (const key of TREE_RESOURCE_KEYS) {
+      resources[`tree.${key}`] = summarizeNumeric(runs.map(r => r.resources?.tree?.[key]))
+    }
+    for (const key of USAGE_KEYS) {
+      resources[`tree.usage.${key}`] = summarizeNumeric(runs.map(r => r.resources?.tree?.usage?.[key]))
+    }
+  }
+  if (runs.some(r => r.resources?.subagents)) {
+    for (const key of SUBAGENT_RESOURCE_KEYS) {
+      resources[`subagents.${key}`] = summarizeNumeric(runs.map(r => r.resources?.subagents?.[key]))
+    }
+  }
   return resources
 }
 
@@ -246,7 +261,16 @@ function resolveMetricSeriesFromRuns(runs, metric) {
     const id = metric.slice('pairwise:'.length, -'.score'.length)
     return summarizeNumeric(runs.map(r => r._pairwise?.find(p => p.id === id)?.verdict?.score))
   }
-  if (metric.startsWith('resources.usage.')) {
+  if (metric.startsWith('resources.tree.usage.')) {
+    const key = metric.slice('resources.tree.usage.'.length)
+    if (USAGE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.tree?.usage?.[key]))
+  } else if (metric.startsWith('resources.tree.')) {
+    const key = metric.slice('resources.tree.'.length)
+    if (TREE_RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.tree?.[key]))
+  } else if (metric.startsWith('resources.subagents.')) {
+    const key = metric.slice('resources.subagents.'.length)
+    if (SUBAGENT_RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.subagents?.[key]))
+  } else if (metric.startsWith('resources.usage.')) {
     const key = metric.slice('resources.usage.'.length)
     if (USAGE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.usage?.[key]))
   } else if (metric.startsWith('resources.')) {

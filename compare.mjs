@@ -355,6 +355,20 @@ export function compareArms(comparisonInput, loadedSpec) {
       usageDelta[field] = numericDelta(baseRec.result?.usage?.[field], treatRec.result?.usage?.[field])
     }
     resourceDeltas.usage = usageDelta
+    if (baseRec.result?.tree || treatRec.result?.tree) {
+      const treeDelta = {}
+      for (const field of ['steps', 'modelCalls', 'toolCalls', 'toolErrors']) {
+        treeDelta[field] = numericDelta(baseRec.result?.tree?.[field], treatRec.result?.tree?.[field])
+      }
+      treeDelta.usage = {}
+      for (const field of USAGE_FIELDS) {
+        treeDelta.usage[field] = numericDelta(baseRec.result?.tree?.usage?.[field], treatRec.result?.tree?.usage?.[field])
+      }
+      resourceDeltas.tree = treeDelta
+    }
+    if (baseRec.result?.subagents || treatRec.result?.subagents) {
+      resourceDeltas.subagentCount = numericDelta(baseRec.result?.subagents?.count, treatRec.result?.subagents?.count)
+    }
 
     const pairwise = pairwiseEvaluators.map(item => runPairwiseCheck(item, baseRec, treatRec, loadedSpec))
     const singleVerdict = treatRec.evaluation.verdict

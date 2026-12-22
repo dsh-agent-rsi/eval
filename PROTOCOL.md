@@ -223,7 +223,7 @@ Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"
 - `pareto`: computed strictly over evaluated dimensions (`verdict.status`, each evaluator's status and numeric score, and `pairwise:<id>` winners). Raw resource metrics remain in `resourceDeltas` without assumed directionality.
   - `relation`: `"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`. Returns `"incomparable"` whenever unknown dimensions exist without a confirmed tradeoff (so missing metrics never produce a false `"dominates"`).
   - `observedRelation`: comparison across only the observed dimensions.
-- `resourceDeltas`: numeric diffs (`treatment - baseline`, or `null` if either side is non-finite) for `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `durationMs`, and `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}`.
+- `resourceDeltas`: numeric diffs (`treatment - baseline`, or `null` if either side is non-finite) for `steps`, `modelCalls`, `toolCalls`, `toolErrors`, `durationMs`, and `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}`. When either arm carries `tree` or `subagents`, `resourceDeltas.tree` (same shape minus `durationMs`) and `resourceDeltas.subagentCount` are also attached, and `arms[].resources` preserves compact `tree` and `subagents` (`count`, `activations`, `maxDepth`, `failed`, `accountingComplete`, `concurrentWriters`) summaries.
 
 ### `aggregate`
 
@@ -247,7 +247,7 @@ mcnemar:
 
 noise_gates:
   - id: quality-gain
-    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field>
+    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field> | resources.tree.<field> | resources.tree.usage.<field> | resources.subagents.<field>
     direction: higher       # higher | lower
     estimator: mad          # mad | sd | se
     multiplier: 2

@@ -223,7 +223,7 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 - `pareto`：仅基于评测维度（`verdict.status`、各评测器的状态与数值分数，以及 `pairwise:<id>` 的胜负）计算，不对原始资源指标擅自假设优劣方向。
   - `relation`：`"dominates" | "dominated" | "tradeoff" | "equal" | "incomparable"`。当存在未知维度且未出现明确权衡时返回 `"incomparable"`，避免将缺失指标误判为 `"dominates"`。
   - `observedRelation`：仅基于已知维度的支配关系。
-- `resourceDeltas`：`steps`、`modelCalls`、`toolCalls`、`toolErrors`、`durationMs` 及 `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}` 的差值（`treatment - baseline`，任一侧非有限值时为 `null`）。
+- `resourceDeltas`：`steps`、`modelCalls`、`toolCalls`、`toolErrors`、`durationMs` 及 `usage.{inputTokens,cacheReadTokens,cacheWriteTokens,outputTokens,reasoningTokens}` 的差值（`treatment - baseline`，任一侧非有限值时为 `null`）。当任一臂含 `tree` 或 `subagents` 时，同步附带 `resourceDeltas.tree`（同结构，不含 `durationMs`）与 `resourceDeltas.subagentCount`，且 `arms[].resources` 保留精简的 `tree` 与 `subagents`（`count`、`activations`、`maxDepth`、`failed`、`accountingComplete`、`concurrentWriters`）标量汇总。
 
 ### `aggregate`
 
@@ -247,7 +247,7 @@ mcnemar:
 
 noise_gates:
   - id: quality-gain
-    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field>
+    metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field> | resources.tree.<field> | resources.tree.usage.<field> | resources.subagents.<field>
     direction: higher       # higher | lower
     estimator: mad          # mad | sd | se
     multiplier: 2

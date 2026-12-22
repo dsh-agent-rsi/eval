@@ -1446,6 +1446,113 @@ test('regression: aggregate audit fixes (pairwise admission, task/resultId dedup
   assert.equal(m32.status, 'pass')
 })
 
+test('multi-agent tree and subagents resources, deltas, metric gates, and aggregate noise gates', () => {
+  const zeroUsage = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0 }
+  const makeArm = ({ name, group, repeat, rootOut, treeOut, subCount, failed = 0, accountingComplete = true }) => ({
+    name,
+    group,
+    repeat,
+    id: `res-${name}`,
+    status: 'completed',
+    steps: 1,
+    modelCalls: 1,
+    toolCalls: 1,
+    toolErrors: 0,
+    durationMs: 100,
+    usage: { ...zeroUsage, inputTokens: 10, outputTokens: rootOut },
+    workspaceDiff: { hasChanges: false, changedFiles: [], addedFiles: [], deletedFiles: [], stat: '', patch: '', patchTruncated: false },
+    subagents: {
+      count: subCount,
+      activations: subCount,
+      maxDepth: subCount > 0 ? 1 : 0,
+      failed,
+      accountingComplete,
+      concurrentWriters: false,
+      items: [{ id: 'hidden-detail' }]
+    },
+    tree: {
+      steps: 1 + subCount,
+      modelCalls: 1 + subCount,
+      toolCalls: 1 + subCount,
+      toolErrors: 0,
+      usage: { ...zeroUsage, inputTokens: 10 + subCount * 5, outputTokens: treeOut }
+    }
+  })
+
+  const spec = loadSpec({
+    version: 1,
+    task: 'multi-agent-budget',
+    evaluators: [
+      { id: 'tree-out-cap', type: 'metric', field: 'tree.usage.outputTokens', max: 100, required: true },
+      { id: 'no-failed-subagents', type: 'metric', field: 'subagents.failed', max: 0, required: true }
+    ]
+  })
+
+  // 1. Metric gates enforce tree.usage.outputTokens and subagents.failed, and keep null as inconclusive
+  const evPass = evaluateRun(makeArm({ name: 'a', rootOut: 20, treeOut: 80, subCount: 1 }), spec)
+  assert.equal(evPass.verdict.status, 'pass')
+  assert.equal(evPass.resources.tree.usage.outputTokens, 80)
+  assert.equal(evPass.resources.subagents.count, 1)
+  assert.equal(evPass.resources.subagents.accountingComplete, true)
+  assert.equal(evPass.resources.subagents.items, undefined)
+
+  const evFail = evaluateRun(makeArm({ name: 'b', rootOut: 20, treeOut: 150, subCount: 1, failed: 1 }), spec)
+  assert.equal(evFail.verdict.status, 'fail')
+
+  const evNull = evaluateRun(makeArm({ name: 'c', rootOut: 20, treeOut: null, subCount: 1, accountingComplete: false }), spec)
+  assert.equal(evNull.verdict.status, 'inconclusive')
+  assert.equal(evNull.resources.tree.usage.outputTokens, null)
+  assert.equal(evNull.resources.subagents.accountingComplete, false)
+
+  // 2. compareArms attaches resourceDeltas.tree and resourceDeltas.subagentCount
+  const cmp = compareArms({
+    arms: [
+      makeArm({ name: 'baseline-1', group: 'baseline', repeat: 1, rootOut: 20, treeOut: 100, subCount: 2 }),
+      makeArm({ name: 'baseline-2', group: 'baseline', repeat: 2, rootOut: 20, treeOut: 98, subCount: 2 }),
+      makeArm({ name: 'baseline-3', group: 'baseline', repeat: 3, rootOut: 20, treeOut: 102, subCount: 2 }),
+      makeArm({ name: 'lean-1', group: 'lean', repeat: 1, rootOut: 20, treeOut: 60, subCount: 1 }),
+      makeArm({ name: 'lean-2', group: 'lean', repeat: 2, rootOut: 20, treeOut: 58, subCount: 1 }),
+      makeArm({ name: 'lean-3', group: 'lean', repeat: 3, rootOut: 20, treeOut: 62, subCount: 1 })
+    ]
+  }, spec)
+  const leanCmp = cmp.comparisons.find(c => c.name === 'lean-1')
+  assert.equal(leanCmp.resourceDeltas.subagentCount, -1)
+  assert.equal(leanCmp.resourceDeltas.tree.steps, -1)
+  assert.equal(leanCmp.resourceDeltas.tree.usage.outputTokens, -40)
+  assert.equal(leanCmp.resourceDeltas.usage.outputTokens, 0) // root usage unchanged!
+
+  // 3. aggregate supports noise_gates on resources.tree.usage.outputTokens and resources.subagents.count
+  const agg = aggregateResults(cmp, loadAggregateConfig({
+    version: 1,
+    noise_gates: [
+      { id: 'tree-tokens-down', metric: 'resources.tree.usage.outputTokens', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, required: true },
+      { id: 'fewer-subagents', metric: 'resources.subagents.count', direction: 'lower', min_delta: 0.5, min_repeats: 3, required: true }
+    ]
+  }))
+  assert.equal(agg.verdict.status, 'pass')
+  assert.equal(agg.groups.lean.resources['tree.usage.outputTokens'].mean, 60)
+  assert.equal(agg.groups.lean.resources['subagents.count'].mean, 1)
+
+  // 4. Null tree usage yields inconclusive noise gate rather than coercing to 0
+  const cmpNull = compareArms({
+    arms: [
+      makeArm({ name: 'b1', group: 'baseline', repeat: 1, rootOut: 20, treeOut: null, subCount: 1, accountingComplete: false }),
+      makeArm({ name: 'b2', group: 'baseline', repeat: 2, rootOut: 20, treeOut: null, subCount: 1, accountingComplete: false }),
+      makeArm({ name: 'b3', group: 'baseline', repeat: 3, rootOut: 20, treeOut: null, subCount: 1, accountingComplete: false }),
+      makeArm({ name: 't1', group: 'treat', repeat: 1, rootOut: 20, treeOut: 50, subCount: 1 }),
+      makeArm({ name: 't2', group: 'treat', repeat: 2, rootOut: 20, treeOut: 50, subCount: 1 }),
+      makeArm({ name: 't3', group: 'treat', repeat: 3, rootOut: 20, treeOut: 50, subCount: 1 })
+    ]
+  }, spec)
+  const aggNull = aggregateResults(cmpNull, loadAggregateConfig({
+    version: 1,
+    noise_gates: [
+      { id: 'tree-tokens-down', metric: 'resources.tree.usage.outputTokens', direction: 'lower', min_repeats: 3, required: true }
+    ]
+  }))
+  assert.equal(aggNull.comparisons[0].gates[0].verdict.status, 'inconclusive')
+})
+
 
 
 

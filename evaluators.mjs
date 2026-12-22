@@ -12,20 +12,38 @@ export const PAIRWISE_RAW_WINNERS = Object.freeze(['A', 'B', 'tie'])
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 const TAIL_MAX_BYTES = 4096
 const RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
+const TREE_RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors']
+const SUBAGENT_RESOURCE_FIELDS = ['count', 'activations', 'maxDepth', 'failed']
 const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
+
+const finiteOrNull = val => (typeof val === 'number' && Number.isFinite(val) ? val : null)
 
 export function extractResources(result) {
   const out = {}
   for (const field of RESOURCE_FIELDS) {
-    const val = result?.[field]
-    out[field] = typeof val === 'number' && Number.isFinite(val) ? val : null
+    out[field] = finiteOrNull(result?.[field])
   }
   const usage = {}
   for (const field of USAGE_FIELDS) {
-    const val = result?.usage?.[field]
-    usage[field] = typeof val === 'number' && Number.isFinite(val) ? val : null
+    usage[field] = finiteOrNull(result?.usage?.[field])
   }
   out.usage = usage
+  if (result?.tree && typeof result.tree === 'object' && !Array.isArray(result.tree)) {
+    const tree = {}
+    for (const field of TREE_RESOURCE_FIELDS) tree[field] = finiteOrNull(result.tree[field])
+    tree.usage = {}
+    for (const field of USAGE_FIELDS) tree.usage[field] = finiteOrNull(result.tree.usage?.[field])
+    out.tree = tree
+  }
+  if (result?.subagents && typeof result.subagents === 'object' && !Array.isArray(result.subagents)) {
+    const subagents = {}
+    for (const field of SUBAGENT_RESOURCE_FIELDS) subagents[field] = finiteOrNull(result.subagents[field])
+    subagents.accountingComplete = typeof result.subagents.accountingComplete === 'boolean'
+      ? result.subagents.accountingComplete : null
+    subagents.concurrentWriters = typeof result.subagents.concurrentWriters === 'boolean'
+      ? result.subagents.concurrentWriters : null
+    out.subagents = subagents
+  }
   return out
 }
 
