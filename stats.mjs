@@ -114,21 +114,47 @@ export function exactOneSidedMcNemar(b, c, { alpha = 0.05 } = {}) {
 
   const nd = b + c
   let pValue = 1
+  let exactSignificant = false
   if (nd > 0) {
-    const logFact = new Float64Array(nd + 1)
-    for (let i = 1; i <= nd; i++) logFact[i] = logFact[i - 1] + Math.log(i)
-    const logHalfPow = -nd * Math.LN2
-    let sum = 0
-    for (let k = b; k <= nd; k++) {
-      const logTerm = logFact[nd] - logFact[k] - logFact[nd - k] + logHalfPow
-      sum += Math.exp(logTerm)
+    if (nd <= 1022) {
+      // Exact BigInt binomial upper tail: sum_{k=b..nd} C(nd, k) / 2^nd.
+      // Computing in BigInt avoids log/exp drift at exact dyadic boundaries (e.g. 1/16 = 0.0625).
+      const m = Math.min(b, nd - b)
+      let comb = 1n
+      for (let i = 1; i <= m; i++) {
+        comb = (comb * BigInt(nd - m + i)) / BigInt(i)
+      }
+      let tailSum = comb
+      for (let k = b; k < nd; k++) {
+        comb = (comb * BigInt(nd - k)) / BigInt(k + 1)
+        tailSum += comb
+      }
+      pValue = Math.min(1, Math.max(0, Number(tailSum) / (2 ** nd)))
+      exactSignificant = b > c && pValue <= alpha
+    } else {
+      const logFact = new Float64Array(nd + 1)
+      for (let i = 1; i <= nd; i++) logFact[i] = logFact[i - 1] + Math.log(i)
+      const logHalfPow = -nd * Math.LN2
+      let sum = 0
+      for (let k = b; k <= nd; k++) {
+        const logTerm = logFact[nd] - logFact[k] - logFact[nd - k] + logHalfPow
+        sum += Math.exp(logTerm)
+      }
+      pValue = Math.min(1, Math.max(0, sum))
+      exactSignificant = b > c && pValue <= alpha + 1e-12
     }
-    pValue = Math.min(1, Math.max(0, sum))
   }
 
-  const minDiscordantForAlpha = Math.ceil(-Math.log2(alpha))
+  let minDiscordantForAlpha = Math.ceil(-Math.log2(alpha))
+  while (minDiscordantForAlpha > 1 && 2 ** -(minDiscordantForAlpha - 1) <= alpha) {
+    minDiscordantForAlpha--
+  }
+  while (2 ** -minDiscordantForAlpha > alpha) {
+    minDiscordantForAlpha++
+  }
+
   const underpowered = nd < minDiscordantForAlpha
-  const significant = nd > 0 && b > c && pValue <= alpha
+  const significant = nd > 0 && exactSignificant
 
   let status
   if (c > b) status = 'fail'

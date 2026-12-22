@@ -264,8 +264,10 @@ reliability_gates:
     required: false
 ```
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `flakyTasks`、`binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
 
-- 精确单侧 McNemar 检验**严格在任务级配对结果上计算**（`b` = fail→pass，`c` = pass→fail），绝不把同任务内的多次 repeat 拍平（避免伪重复）。在 `alpha = 0.05` 时 `minDiscordantForAlpha` 为 `5`（`1/32 = 0.03125`）；`c > b` 判 `fail`，`pValue <= alpha && b > c` 判 `pass`，分歧对不足判 `inconclusive`，其余判 `fail`。
-- Noise 门控要求 `improvement >= max(min_delta, multiplier * noise)`，任一侧有效样本数小于 `min_repeats` 时返回 `inconclusive`。
-- 单组 A/A 输入返回 `comparisons: []` 与完整的稳定性及波动报告（若配置了 `reliability_gates`，也会针对该组进行校验）。
+- **准入一致性**：来自 `compare` 的候选臂统一读取 `comparisons[].admissionVerdict`（综合单臂与必选 pairwise 裁判结论），避免聚合绕过必选 pairwise 否决；基线组自身重复采样保持其单臂 `verdict`。
+- **防伪重复校验**：多任务输入（`taskEntries.length > 1`）强制要求每项提供显式且唯一的非空 `taskId` 或 `task`，同时拒绝输入中出现重复的非空 `resultId`。
+- **精确单侧 McNemar 检验**：严格在**任务级配对结果**上计算（`b` = fail→pass，`c` = pass→fail），对 `nd <= 1022` 使用精确 `BigInt` 二项分布求和（消除 `alpha = 0.0625` 等精确边界的浮点误差）。在 `majority` 规则下，评测器 `error` 绝不会被计作任务 `fail`。
+- **Noise 门控**：严格只在基线与候选**共同完成的配对任务**上计算（`pairedTasks === 0` 返回 `inconclusive`），并在 `passRate`、`verdict.score`、`evaluator:<id>.score`、`pairwise:<id>.score`、`resources.*` 上统一以有效运行样本为单位。
+- **组级 `flaky` 与单组 A/A**：组级 `binary.flaky` 仅表示至少有一个任务在重复采样中出现波动（`flakyTasks > 0`），不把跨任务难易差异误判为不稳定。单组输入返回 `comparisons: []` 并照常校验 `reliability_gates`，若配置了必选的 `mcnemar` 或 `noise_gates` 绝不会静默返回 `pass`（返回 `inconclusive`）。

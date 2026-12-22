@@ -185,24 +185,34 @@ function resolveTaskOutcome(binary, rule) {
     if (binary.fail > 0 && binary.inconclusive === 0 && binary.error === 0 && binary.skipped === 0) return 'fail'
     return 'inconclusive'
   }
-  // majority
+  // majority: evaluator/infrastructure errors are never treated as task failures
   if (binary.pass > binary.total / 2) return 'pass'
-  if (binary.fail + binary.error >= binary.total / 2 && binary.pass <= binary.total / 2) return 'fail'
+  if (binary.fail > binary.total / 2) return 'fail'
+  if (binary.decisive === binary.total && binary.fail >= binary.total / 2) return 'fail'
   return 'inconclusive'
 }
 
 function collectScoreSeries(runs) {
-  const verdictScores = runs.map(r => r.verdict?.score)
+  const verdictScores = runs.map(r => r._effectiveScore)
   const scores = { 'verdict.score': summarizeNumeric(verdictScores) }
   const evalIds = new Set()
+  const pairwiseIds = new Set()
   for (const r of runs) {
     for (const ev of r.evaluators ?? []) {
       if (ev?.id) evalIds.add(ev.id)
+    }
+    for (const pw of r._pairwise ?? []) {
+      if (pw?.id) pairwiseIds.add(pw.id)
     }
   }
   for (const id of [...evalIds].sort()) {
     scores[`evaluator:${id}.score`] = summarizeNumeric(
       runs.map(r => r.evaluators?.find(e => e.id === id)?.verdict?.score)
+    )
+  }
+  for (const id of [...pairwiseIds].sort()) {
+    scores[`pairwise:${id}.score`] = summarizeNumeric(
+      runs.map(r => r._pairwise?.find(p => p.id === id)?.verdict?.score)
     )
   }
   return scores
@@ -219,22 +229,36 @@ function collectResourceSeries(runs) {
   return resources
 }
 
-function resolveMetricSeries(groupSummary, metric) {
+function resolveMetricSeriesFromRuns(runs, metric) {
   if (metric === 'passRate') {
-    return summarizeNumeric(groupSummary.perTask.map(t => t.binary.passRate))
+    return summarizeNumeric(runs.map(r => (
+      r._effectiveStatus === 'pass' ? 1 : r._effectiveStatus === 'fail' ? 0 : null
+    )))
   }
-  if (Object.hasOwn(groupSummary.scores, metric)) {
-    return groupSummary.scores[metric]
+  if (metric === 'verdict.score') {
+    return summarizeNumeric(runs.map(r => r._effectiveScore))
   }
-  if (metric.startsWith('resources.')) {
+  if (metric.startsWith('evaluator:') && metric.endsWith('.score')) {
+    const id = metric.slice('evaluator:'.length, -'.score'.length)
+    return summarizeNumeric(runs.map(r => r.evaluators?.find(e => e.id === id)?.verdict?.score))
+  }
+  if (metric.startsWith('pairwise:') && metric.endsWith('.score')) {
+    const id = metric.slice('pairwise:'.length, -'.score'.length)
+    return summarizeNumeric(runs.map(r => r._pairwise?.find(p => p.id === id)?.verdict?.score))
+  }
+  if (metric.startsWith('resources.usage.')) {
+    const key = metric.slice('resources.usage.'.length)
+    if (USAGE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.usage?.[key]))
+  } else if (metric.startsWith('resources.')) {
     const key = metric.slice('resources.'.length)
-    if (Object.hasOwn(groupSummary.resources, key)) return groupSummary.resources[key]
+    if (RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.[key]))
   }
   return summarizeNumeric([])
 }
 
 function evaluateReliabilityGate(groupSummary, gate) {
   const b = groupSummary.binary
+  const flakyTasks = groupSummary.flakyTasks ?? 0
   if (b.decisive < gate.min_repeats) {
     return {
       id: gate.id,
@@ -245,7 +269,7 @@ function evaluateReliabilityGate(groupSummary, gate) {
         score: null,
         explain: `Insufficient decisive repeats for "${gate.id}" (${b.decisive} < min_repeats ${gate.min_repeats}).`
       },
-      evidence: { decisive: b.decisive, minRepeats: gate.min_repeats, passRate: b.passRate, wilson95: b.wilson95, flaky: b.flaky }
+      evidence: { decisive: b.decisive, minRepeats: gate.min_repeats, passRate: b.passRate, wilson95: b.wilson95, flaky: b.flaky, flakyTasks }
     }
   }
   const reasons = []
@@ -256,7 +280,7 @@ function evaluateReliabilityGate(groupSummary, gate) {
     reasons.push(`wilson95.low ${(b.wilson95?.low ?? 0).toFixed(3)} < ${gate.min_wilson_low}`)
   }
   if (gate.require_no_flaky === true && b.flaky) {
-    reasons.push(`flaky (${b.pass}/${b.total} passed)`)
+    reasons.push(`flaky (${flakyTasks}/${groupSummary.taskCount} task(s) had inconsistent repeats)`)
   }
   const passed = reasons.length === 0
   return {
@@ -277,9 +301,17 @@ function evaluateReliabilityGate(groupSummary, gate) {
       decisive: b.decisive,
       passRate: b.passRate,
       wilson95: b.wilson95,
-      flaky: b.flaky
+      flaky: b.flaky,
+      flakyTasks
     }
   }
+}
+
+function extractResultId(run) {
+  for (const candidate of [run?.resultId, run?.provenance?.resultId]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return null
 }
 
 function normalizeInputTasks(input) {
@@ -299,14 +331,17 @@ function normalizeInputTasks(input) {
       for (let i = 0; i < input.runs.length; i++) {
         const r = input.runs[i]
         if (!isPlainObject(r)) throw new Error(`Invalid runs[${i}]: expected object`)
-        const taskId = r.task ?? 'default'
+        const taskId = typeof r.task === 'string' && r.task.trim() ? r.task.trim() : 'default'
         if (!byTask.has(taskId)) byTask.set(taskId, [])
-        const group = typeof r.group === 'string' && r.group ? r.group : (typeof r.name === 'string' && r.name ? r.name : 'default')
+        const group = typeof r.group === 'string' && r.group.trim()
+          ? r.group.trim()
+          : (typeof r.name === 'string' && r.name.trim() ? r.name.trim() : 'default')
         byTask.get(taskId).push({ ...r, group })
       }
+      if (byTask.size === 0) throw new Error('Aggregate input must contain at least one task result')
       return {
         explicitBaseline,
-        tasks: [...byTask.entries()].map(([taskId, arms]) => ({ taskId, baselineHint: null, arms }))
+        tasks: [...byTask.entries()].map(([taskId, arms]) => ({ taskId, baselineHint: null, arms, comparisons: [] }))
       }
     } else if (Array.isArray(input.arms)) {
       // Single compare output: input.baseline is an arm name, resolved via baselineHint below
@@ -324,7 +359,13 @@ function normalizeInputTasks(input) {
   const tasks = taskEntries.map((entry, idx) => {
     if (!isPlainObject(entry) || !Array.isArray(entry.arms) || entry.arms.length === 0)
       throw new Error(`Invalid task entry at index ${idx}: expected object with non-empty arms array`)
-    const taskId = entry.taskId ?? entry.task ?? `task-${idx + 1}`
+    const rawTaskId = typeof entry.taskId === 'string' && entry.taskId.trim()
+      ? entry.taskId.trim()
+      : (typeof entry.task === 'string' && entry.task.trim() ? entry.task.trim() : null)
+    if (taskEntries.length > 1 && !rawTaskId) {
+      throw new Error(`Multi-task aggregate requires explicit non-empty "taskId" or "task" on every task entry (missing at index ${idx})`)
+    }
+    const taskId = rawTaskId ?? 'default'
     if (seenTaskIds.has(taskId)) throw new Error(`Duplicate taskId "${taskId}" in aggregate input`)
     seenTaskIds.add(taskId)
     let baselineHint = null
@@ -332,10 +373,22 @@ function normalizeInputTasks(input) {
       const bArm = entry.arms.find(a => a.name === entry.baseline)
       baselineHint = bArm?.group ?? entry.baseline
     }
-    return { taskId, baselineHint, arms: entry.arms }
+    const comparisons = Array.isArray(entry.comparisons) ? entry.comparisons : []
+    return { taskId, baselineHint, arms: entry.arms, comparisons }
   })
 
   return { explicitBaseline, tasks }
+}
+
+function attachEffectiveVerdict(arm, comp, isBaseline) {
+  const effectiveStatus = isBaseline
+    ? (arm.verdict?.status ?? 'inconclusive')
+    : (comp?.admissionVerdict?.status ?? arm.admissionVerdict?.status ?? arm.verdict?.status ?? 'inconclusive')
+  const effectiveScore = isBaseline
+    ? arm.verdict?.score
+    : (comp?.admissionVerdict?.score ?? arm.admissionVerdict?.score ?? arm.verdict?.score)
+  const pairwise = isBaseline ? [] : (comp?.pairwise ?? arm.pairwise ?? [])
+  return { ...arm, _effectiveStatus: effectiveStatus, _effectiveScore: effectiveScore, _pairwise: pairwise }
 }
 
 export function aggregateResults(input, loadedConfig = null) {
@@ -345,17 +398,28 @@ export function aggregateResults(input, loadedConfig = null) {
   const { explicitBaseline, tasks } = normalizeInputTasks(input)
 
   const allGroupsSet = new Set()
+  const seenResultIds = new Set()
   const perTaskGroups = tasks.map(t => {
     const map = new Map()
+    const compByName = new Map()
+    for (const c of t.comparisons ?? []) {
+      if (isPlainObject(c) && typeof c.name === 'string' && c.name) compByName.set(c.name, c)
+    }
     for (const arm of t.arms) {
       const group = typeof arm.group === 'string' && arm.group ? arm.group : arm.name
       if (typeof group !== 'string' || !group)
         throw new Error(`Arm missing name/group in task "${t.taskId}"`)
+      const rid = extractResultId(arm)
+      if (rid) {
+        if (seenResultIds.has(rid))
+          throw new Error(`Duplicate resultId "${rid}" in aggregate input`)
+        seenResultIds.add(rid)
+      }
       allGroupsSet.add(group)
       if (!map.has(group)) map.set(group, [])
       map.get(group).push(arm)
     }
-    return { taskId: t.taskId, baselineHint: t.baselineHint, map }
+    return { taskId: t.taskId, baselineHint: t.baselineHint, map, compByName }
   })
 
   const allGroups = [...allGroupsSet]
@@ -372,14 +436,19 @@ export function aggregateResults(input, loadedConfig = null) {
   }
 
   const groups = {}
+  const groupTaskRuns = new Map()
   for (const group of allGroups) {
+    const isBaseline = group === baselineGroup
     const allRuns = []
     const perTask = []
+    const runsByTask = new Map()
     for (const t of perTaskGroups) {
-      const runs = t.map.get(group)
-      if (!runs) continue
+      const rawRuns = t.map.get(group)
+      if (!rawRuns) continue
+      const runs = rawRuns.map(r => attachEffectiveVerdict(r, t.compByName.get(r.name), isBaseline))
+      runsByTask.set(t.taskId, runs)
       allRuns.push(...runs)
-      const binary = summarizeBinary(runs.map(r => r.verdict?.status ?? 'inconclusive'))
+      const binary = summarizeBinary(runs.map(r => r._effectiveStatus))
       perTask.push({
         taskId: t.taskId,
         repeatCount: runs.length,
@@ -389,11 +458,18 @@ export function aggregateResults(input, loadedConfig = null) {
         resources: collectResourceSeries(runs)
       })
     }
+    groupTaskRuns.set(group, runsByTask)
+    const flakyTasks = perTask.filter(t => t.binary.flaky).length
+    const groupBinary = summarizeBinary(allRuns.map(r => r._effectiveStatus))
+    // Group-level flakiness reflects inconsistent repeats within at least one task,
+    // never cross-task difficulty differences between deterministic tasks.
+    groupBinary.flaky = flakyTasks > 0
     groups[group] = {
       name: group,
       taskCount: perTask.length,
       repeatCount: allRuns.length,
-      binary: summarizeBinary(allRuns.map(r => r.verdict?.status ?? 'inconclusive')),
+      flakyTasks,
+      binary: groupBinary,
       taskBinary: summarizeBinary(perTask.map(t => t.taskOutcome)),
       scores: collectScoreSeries(allRuns),
       resources: collectResourceSeries(allRuns),
@@ -404,20 +480,26 @@ export function aggregateResults(input, loadedConfig = null) {
   const treatmentGroups = allGroups.filter(g => g !== baselineGroup)
   const baseSummary = groups[baselineGroup]
   const baseByTask = new Map(baseSummary.perTask.map(t => [t.taskId, t]))
+  const baseRunsByTask = groupTaskRuns.get(baselineGroup)
 
   const hasAnyGates = Boolean(config.mcnemar || config.noise_gates?.length || config.reliability_gates?.length)
   const comparisons = treatmentGroups.map(name => {
     const treatSummary = groups[name]
+    const treatRunsByTask = groupTaskRuns.get(name)
     let bothPass = 0
     let bothFail = 0
     let b = 0
     let c = 0
     let excludedTasks = 0
     let pairedTasks = 0
+    const pairedBaseRuns = []
+    const pairedTreatRuns = []
     for (const tEntry of treatSummary.perTask) {
       const bEntry = baseByTask.get(tEntry.taskId)
       if (!bEntry) continue
       pairedTasks++
+      pairedBaseRuns.push(...(baseRunsByTask.get(tEntry.taskId) ?? []))
+      pairedTreatRuns.push(...(treatRunsByTask.get(tEntry.taskId) ?? []))
       const bo = bEntry.taskOutcome
       const to = tEntry.taskOutcome
       if (bo === 'inconclusive' || to === 'inconclusive') {
@@ -433,9 +515,11 @@ export function aggregateResults(input, loadedConfig = null) {
       }
     }
 
+    const unpairedBaselineTasks = baseSummary.perTask.length - pairedTasks
+    const unpairedTreatmentTasks = treatSummary.perTask.length - pairedTasks
     const alpha = config.mcnemar?.alpha ?? 0.05
     const mcnemarStats = exactOneSidedMcNemar(b, c, { alpha })
-    const mcnemar = { pairedTasks, excludedTasks, bothPass, bothFail, ...mcnemarStats }
+    const mcnemar = { pairedTasks, excludedTasks, unpairedBaselineTasks, unpairedTreatmentTasks, bothPass, bothFail, ...mcnemarStats }
 
     const gates = []
     if (config.mcnemar) {
@@ -455,9 +539,19 @@ export function aggregateResults(input, loadedConfig = null) {
     }
 
     for (const ng of config.noise_gates ?? []) {
-      const baseMetric = resolveMetricSeries(baseSummary, ng.metric)
-      const treatMetric = resolveMetricSeries(treatSummary, ng.metric)
-      gates.push(evaluateNoiseGate(baseMetric, treatMetric, ng))
+      const baseMetric = resolveMetricSeriesFromRuns(pairedBaseRuns, ng.metric)
+      const treatMetric = resolveMetricSeriesFromRuns(pairedTreatRuns, ng.metric)
+      const gateResult = evaluateNoiseGate(baseMetric, treatMetric, ng)
+      gateResult.evidence = {
+        ...gateResult.evidence,
+        pairedTasks,
+        unpairedBaselineTasks,
+        unpairedTreatmentTasks
+      }
+      if (pairedTasks === 0) {
+        gateResult.verdict.explain = `No paired tasks shared between "${baselineGroup}" and "${name}" for noise gate "${ng.id}" (pairedTasks=0).`
+      }
+      gates.push(gateResult)
     }
 
     for (const rg of config.reliability_gates ?? []) {
@@ -483,8 +577,34 @@ export function aggregateResults(input, loadedConfig = null) {
 
   let verdict
   if (comparisons.length === 0) {
-    // Pure A/A single-group summary
+    // Pure A/A single-group summary; never silently drop configured comparison gates
     const aaGates = (config.reliability_gates ?? []).map(rg => evaluateReliabilityGate(baseSummary, rg))
+    if (config.mcnemar) {
+      aaGates.push({
+        id: 'mcnemar',
+        type: 'mcnemar',
+        required: config.mcnemar.required,
+        verdict: {
+          status: 'inconclusive',
+          score: null,
+          explain: `Cannot evaluate McNemar test with only 1 group ("${baselineGroup}"); provide at least 2 distinct groups.`
+        },
+        evidence: { pairedTasks: 0, groupCount: 1 }
+      })
+    }
+    for (const ng of config.noise_gates ?? []) {
+      aaGates.push({
+        id: ng.id,
+        type: 'noise_gate',
+        required: ng.required,
+        verdict: {
+          status: 'inconclusive',
+          score: null,
+          explain: `Cannot evaluate noise gate "${ng.id}" with only 1 group ("${baselineGroup}"); provide at least 2 distinct groups.`
+        },
+        evidence: { metric: ng.metric, pairedTasks: 0, groupCount: 1 }
+      })
+    }
     if (aaGates.length > 0) {
       verdict = aggregateVerdict(aaGates)
     } else {

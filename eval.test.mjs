@@ -1261,6 +1261,192 @@ test('release-notes script validates tag parity, extracts exact section, and app
   assert.match(first.notes, /\*\*Full Changelog\*\*: https:\/\/github\.com\/dsh-agent-rsi\/eval\/commits\/v0\.1\.0/)
 })
 
+test('regression: aggregate audit fixes (pairwise admission, task/resultId dedup, majority error, single-group gates, paired noise, passRate unit, group flaky, McNemar dyadic boundary)', () => {
+  // 1. P1: Required pairwise failure in compare MUST block aggregate (not overridden by single-arm pass)
+  withTempDir(dir => {
+    const rejectJudge = join(dir, 'reject-judge.mjs')
+    writeFileSync(rejectJudge, `
+      import { readFileSync } from 'node:fs'
+      readFileSync(0, 'utf8')
+      console.log(JSON.stringify({ status: 'fail', winner: 'A', explain: 'Rejected by required pairwise judge' }))
+    `, 'utf8')
+    const spec = loadSpec({
+      version: 1,
+      task: 'pw-gate-task',
+      evaluators: [
+        { id: 'done', type: 'metric', field: 'status', equals: 'completed', required: true },
+        { id: 'judge', type: 'external', scope: 'pairwise', required: true, command: [process.execPath, rejectJudge] }
+      ]
+    })
+    const cmp = compareArms({
+      arms: [
+        { name: 'baseline-1', group: 'baseline', repeat: 1, status: 'completed' },
+        { name: 'baseline-2', group: 'baseline', repeat: 2, status: 'completed' },
+        { name: 'variant-1', group: 'variant', repeat: 1, status: 'completed' },
+        { name: 'variant-2', group: 'variant', repeat: 2, status: 'completed' }
+      ]
+    }, spec)
+    assert.equal(cmp.verdict.status, 'fail')
+    const aggNoCfg = aggregateResults(cmp)
+    assert.equal(aggNoCfg.groups.baseline.binary.pass, 2)
+    assert.equal(aggNoCfg.groups.variant.binary.fail, 2)
+    assert.equal(aggNoCfg.groups.variant.binary.pass, 0)
+    assert.equal(aggNoCfg.comparisons[0].mcnemar.c, 1)
+    assert.equal(aggNoCfg.verdict.status, 'fail')
+    const aggRel = aggregateResults(cmp, loadAggregateConfig({
+      version: 1,
+      reliability_gates: [{ id: 'rel', min_pass_rate: 0.9, min_repeats: 2, required: true }]
+    }))
+    assert.equal(aggRel.verdict.status, 'fail')
+  })
+
+  // 2. P1: Duplicating untagged compare results or reusing resultIds MUST throw
+  const untagged = {
+    action: 'compare',
+    task: null,
+    baseline: 'baseline',
+    arms: [
+      { name: 'baseline', verdict: { status: 'fail', score: 0 } },
+      { name: 'variant', verdict: { status: 'pass', score: 1 } }
+    ]
+  }
+  assert.throws(
+    () => aggregateResults([untagged, untagged, untagged, untagged, untagged], loadAggregateConfig({ version: 1, mcnemar: { required: true } })),
+    /explicit non-empty "taskId" or "task"/
+  )
+  assert.throws(
+    () => aggregateResults([
+      {
+        action: 'compare', task: 't1', baseline: 'baseline',
+        arms: [
+          { name: 'baseline', resultId: 'run-dup-1', verdict: { status: 'fail', score: 0 } },
+          { name: 'variant', resultId: 'run-v1', verdict: { status: 'pass', score: 1 } }
+        ]
+      },
+      {
+        action: 'compare', task: 't2', baseline: 'baseline',
+        arms: [
+          { name: 'baseline', resultId: 'run-dup-1', verdict: { status: 'fail', score: 0 } },
+          { name: 'variant', resultId: 'run-v2', verdict: { status: 'pass', score: 1 } }
+        ]
+      }
+    ]),
+    /Duplicate resultId/
+  )
+
+  // 3. P1: majority rule MUST NOT count evaluator errors as task failure
+  const errTasks = [1, 2, 3, 4, 5].map(i => ({
+    action: 'compare',
+    task: `err-t${i}`,
+    baseline: 'b1',
+    arms: [
+      { name: 'b1', group: 'baseline', repeat: 1, verdict: { status: 'pass', score: 1 } },
+      { name: 'b2', group: 'baseline', repeat: 2, verdict: { status: 'error', score: null } },
+      { name: 'b3', group: 'baseline', repeat: 3, verdict: { status: 'error', score: null } },
+      { name: 'v1', group: 'variant', repeat: 1, verdict: { status: 'pass', score: 1 } },
+      { name: 'v2', group: 'variant', repeat: 2, verdict: { status: 'pass', score: 1 } },
+      { name: 'v3', group: 'variant', repeat: 3, verdict: { status: 'pass', score: 1 } }
+    ]
+  }))
+  const aggErr = aggregateResults(errTasks, loadAggregateConfig({
+    version: 1,
+    task_pass_rule: 'majority',
+    mcnemar: { alpha: 0.05, required: true }
+  }))
+  assert.equal(aggErr.groups.baseline.perTask[0].taskOutcome, 'inconclusive')
+  assert.equal(aggErr.comparisons[0].mcnemar.b, 0)
+  assert.equal(aggErr.comparisons[0].mcnemar.excludedTasks, 5)
+  assert.equal(aggErr.verdict.status, 'inconclusive')
+
+  // 4. P1: Missing group collapsing into 1 group MUST NOT skip required comparison gates
+  const collapsed = aggregateResults({
+    runs: [
+      { task: 't1', verdict: { status: 'pass', score: 1 }, resources: { usage: { outputTokens: 100 } } },
+      { task: 't2', verdict: { status: 'pass', score: 1 }, resources: { usage: { outputTokens: 50 } } }
+    ]
+  }, loadAggregateConfig({
+    version: 1,
+    mcnemar: { alpha: 0.05, required: true },
+    noise_gates: [{ id: 'tok', metric: 'resources.usage.outputTokens', direction: 'lower', required: true }]
+  }))
+  assert.equal(collapsed.comparisons.length, 0)
+  assert.equal(collapsed.verdict.status, 'inconclusive')
+
+  // 5. P1: Disjoint task sets (pairedTasks === 0) MUST NOT pass noise gates
+  const disjoint = aggregateResults([
+    { task: 'b-t1', arms: [{ name: 'b1', group: 'baseline', verdict: { status: 'pass', score: 0.5 }, resources: { usage: { outputTokens: 200 } } }] },
+    { task: 'b-t2', arms: [{ name: 'b2', group: 'baseline', verdict: { status: 'pass', score: 0.5 }, resources: { usage: { outputTokens: 210 } } }] },
+    { task: 'b-t3', arms: [{ name: 'b3', group: 'baseline', verdict: { status: 'pass', score: 0.5 }, resources: { usage: { outputTokens: 190 } } }] },
+    { task: 'v-t1', arms: [{ name: 'v1', group: 'variant', verdict: { status: 'pass', score: 1.0 }, resources: { usage: { outputTokens: 20 } } }] },
+    { task: 'v-t2', arms: [{ name: 'v2', group: 'variant', verdict: { status: 'pass', score: 1.0 }, resources: { usage: { outputTokens: 22 } } }] },
+    { task: 'v-t3', arms: [{ name: 'v3', group: 'variant', verdict: { status: 'pass', score: 1.0 }, resources: { usage: { outputTokens: 18 } } }] }
+  ], loadAggregateConfig({
+    version: 1,
+    baseline: 'baseline',
+    noise_gates: [{ id: 'tok', metric: 'resources.usage.outputTokens', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, required: true }]
+  }))
+  assert.equal(disjoint.comparisons[0].mcnemar.pairedTasks, 0)
+  assert.equal(disjoint.comparisons[0].gates[0].verdict.status, 'inconclusive')
+  assert.equal(disjoint.verdict.status, 'inconclusive')
+
+  // 6. P2: passRate noise gate uses decisive run-level sample unit consistently
+  const singleTask5 = {
+    action: 'compare',
+    task: 'pr-task',
+    baseline: 'b1',
+    arms: [
+      ...[1, 2, 3, 4, 5].map(r => ({ name: `b${r}`, group: 'baseline', repeat: r, verdict: { status: 'fail', score: 0 } })),
+      ...[1, 2, 3, 4, 5].map(r => ({ name: `v${r}`, group: 'variant', repeat: r, verdict: { status: 'pass', score: 1 } }))
+    ]
+  }
+  const aggPr = aggregateResults(singleTask5, loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'pr', metric: 'passRate', direction: 'higher', estimator: 'se', multiplier: 2, min_delta: 0.2, min_repeats: 3, required: true }]
+  }))
+  assert.equal(aggPr.comparisons[0].gates[0].evidence.baselineN, 5)
+  assert.equal(aggPr.comparisons[0].gates[0].evidence.treatmentN, 5)
+  assert.equal(aggPr.comparisons[0].gates[0].verdict.status, 'pass')
+  assert.equal(aggPr.verdict.status, 'pass')
+
+  // 7. P2: Group flaky distinguishes deterministic cross-task differences from repeat flakiness
+  const detCrossTask = [
+    {
+      action: 'compare', task: 'easy', baseline: 'b1',
+      arms: [
+        ...[1, 2, 3].map(r => ({ name: `b${r}`, group: 'baseline', repeat: r, verdict: { status: 'pass', score: 1 } })),
+        ...[1, 2, 3].map(r => ({ name: `v${r}`, group: 'variant', repeat: r, verdict: { status: 'pass', score: 1 } }))
+      ]
+    },
+    {
+      action: 'compare', task: 'hard', baseline: 'b1',
+      arms: [
+        ...[1, 2, 3].map(r => ({ name: `b${r}`, group: 'baseline', repeat: r, verdict: { status: 'fail', score: 0 } })),
+        ...[1, 2, 3].map(r => ({ name: `v${r}`, group: 'variant', repeat: r, verdict: { status: 'fail', score: 0 } }))
+      ]
+    }
+  ]
+  const aggDet = aggregateResults(detCrossTask, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'stable', require_no_flaky: true, min_repeats: 3, required: true }]
+  }))
+  assert.equal(aggDet.groups.variant.flakyTasks, 0)
+  assert.equal(aggDet.groups.variant.binary.flaky, false)
+  assert.equal(aggDet.verdict.status, 'pass')
+
+  // 8. P2: Exact dyadic boundary in McNemar (1/16 = 0.0625, 1/32 = 0.03125)
+  const m16 = exactOneSidedMcNemar(4, 0, { alpha: 0.0625 })
+  assert.equal(m16.pValue, 0.0625)
+  assert.equal(m16.minDiscordantForAlpha, 4)
+  assert.equal(m16.significant, true)
+  assert.equal(m16.status, 'pass')
+  const m32 = exactOneSidedMcNemar(5, 0, { alpha: 0.03125 })
+  assert.equal(m32.pValue, 0.03125)
+  assert.equal(m32.minDiscordantForAlpha, 5)
+  assert.equal(m32.significant, true)
+  assert.equal(m32.status, 'pass')
+})
+
+
 
 
 
