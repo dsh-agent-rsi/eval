@@ -18,6 +18,7 @@
     "stats.mjs",
     "aggregate.mjs",
     "assets/",
+    "CHANGELOG.md",
     "README.zh-CN.md",
     "PROTOCOL.md",
     "PROTOCOL.zh-CN.md"

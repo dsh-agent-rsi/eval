@@ -1222,5 +1222,45 @@ test('CLI supports aggregate with piped array, optional YAML config, and --json'
   })
 })
 
+test('release-notes script validates tag parity, extracts exact section, and appends compare link', async () => {
+  const { buildReleaseNotes, extractSection, validateTagVersion } = await import('./scripts/release-notes.mjs')
+  const sample = [
+    '# Changelog',
+    '',
+    '## [Unreleased]',
+    '',
+    '## [0.2.0] - 2026-12-25',
+    '### Added',
+    '- New feature B.',
+    '',
+    '## [0.1.0] - 2026-12-22',
+    '### Added',
+    '- Initial release A.',
+    '',
+    '## [0.0.1] - 2026-12-01',
+    '',
+    '[0.2.0]: https://github.com/dsh-agent-rsi/eval/compare/v0.1.0...v0.2.0'
+  ].join('\n')
+
+  assert.equal(extractSection(sample, '0.2.0'), '### Added\n- New feature B.')
+  assert.equal(extractSection(sample, '0.1.0'), '### Added\n- Initial release A.')
+  assert.throws(() => extractSection(sample, '0.0.1'), /empty/)
+  assert.throws(() => extractSection(sample, '9.9.9'), /missing section/)
+
+  assert.throws(() => validateTagVersion('0.2.0', '0.2.0'), /Invalid release tag/)
+  assert.throws(() => validateTagVersion('v0.2.0', '0.1.0'), /does not match/)
+  assert.equal(validateTagVersion('v0.2.0-rc.1', '0.2.0-rc.1').prerelease, true)
+
+  const pkg = { version: '0.2.0', repository: { url: 'git+https://github.com/dsh-agent-rsi/eval.git' } }
+  const withPrev = buildReleaseNotes({ tag: 'v0.2.0', pkg, changelogText: sample, prevTag: 'v0.1.0' })
+  assert.match(withPrev.notes, /New feature B\./)
+  assert.doesNotMatch(withPrev.notes, /Initial release A\./)
+  assert.match(withPrev.notes, /\*\*Full Changelog\*\*: https:\/\/github\.com\/dsh-agent-rsi\/eval\/compare\/v0\.1\.0\.\.\.v0\.2\.0/)
+
+  const first = buildReleaseNotes({ tag: 'v0.1.0', pkg: { ...pkg, version: '0.1.0' }, changelogText: sample, prevTag: null })
+  assert.match(first.notes, /\*\*Full Changelog\*\*: https:\/\/github\.com\/dsh-agent-rsi\/eval\/commits\/v0\.1\.0/)
+})
+
+
 
 

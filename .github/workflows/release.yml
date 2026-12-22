@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Verify tag matches package.json and CHANGELOG.md
+        shell: bash
+        run: node scripts/release-notes.mjs --tag "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --check
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full test suite
+        run: npm run test:all
+
+  publish-github:
+    name: Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          node scripts/release-notes.mjs \
+            --tag "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out release-notes.md
+
+      - name: Pack tarball and generate checksums
+        id: pack
+        run: |
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          sha256sum "${TARBALL}" > SHA256SUMS.txt
+          echo "tarball=${TARBALL}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FLAGS=()
+          if [[ "${{ steps.pack.outputs.prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "${{ steps.pack.outputs.tarball }}" \
+            SHA256SUMS.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            "${FLAGS[@]}"
+
+  publish-npm:
+    name: Publish to npm
+    needs: publish-github
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Node 24 ships npm >= 11.5.1, required for npm Trusted Publishing (OIDC).
+      # Do not pass registry-url to setup-node when using OIDC, or its placeholder
+      # _authToken line in .npmrc can interfere with OIDC auto-detection.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Configure optional NPM_TOKEN fallback
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -n "${NPM_TOKEN}" ]]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ~/.npmrc
+          fi
+
+      - name: Publish package to npm
+        run: |
+          npm --version
+          DIST_TAG="latest"
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+          npm publish --provenance --access public --tag "${DIST_TAG}"

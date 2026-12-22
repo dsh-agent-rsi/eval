@@ -7,10 +7,13 @@
   <p>
     <a href="README.md">English</a> |
     <strong>简体中文</strong> |
-    <a href="PROTOCOL.zh-CN.md">JSON 协议 (v1)</a>
+    <a href="PROTOCOL.zh-CN.md">JSON 协议 (v1)</a> |
+    <a href="CHANGELOG.md">更新日志</a>
   </p>
   <p>
+    <a href="https://www.npmjs.com/package/@dsh-agent-rsi/eval"><img src="https://img.shields.io/npm/v/%40dsh-agent-rsi%2Feval?style=flat&logo=npm&color=cb3837" alt="npm 版本"></a>
     <a href="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml"><img src="https://github.com/dsh-agent-rsi/eval/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI 状态"></a>
+    <a href="https://github.com/dsh-agent-rsi/eval"><img src="https://img.shields.io/github/stars/dsh-agent-rsi/eval?style=flat&logo=github" alt="GitHub stars"></a>
     <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js 22+"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/github/license/dsh-agent-rsi/eval" alt="MIT 许可"></a>
   </p>
