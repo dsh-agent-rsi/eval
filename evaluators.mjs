@@ -586,6 +586,7 @@ export function evaluateRun(result, loadedSpec) {
   const verdict = aggregateVerdict(evaluatorResults, { scoreFrom: spec.score_from ?? null })
   return {
     schemaVersion: 1,
+    producer: 'dsh-agent-rsi/eval',
     action: 'evaluate',
     task: spec.task ?? null,
     verdict,

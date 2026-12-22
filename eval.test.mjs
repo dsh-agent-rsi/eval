@@ -657,17 +657,23 @@ test('CLI supports validate, evaluate, compare, --result -, --json, and error re
 
     const v = runCli(['validate', '--spec', specFile])
     assert.equal(v.status, 0)
-    assert.equal(JSON.parse(v.stdout).valid, true)
+    const parsedV = JSON.parse(v.stdout)
+    assert.equal(parsedV.producer, 'dsh-agent-rsi/eval')
+    assert.equal(parsedV.valid, true)
 
     const e = runCli(['evaluate', '--result', resultFile, '--spec', specFile])
     assert.equal(e.status, 0)
-    assert.equal(JSON.parse(e.stdout).verdict.status, 'pass')
+    const parsedE = JSON.parse(e.stdout)
+    assert.equal(parsedE.producer, 'dsh-agent-rsi/eval')
+    assert.equal(parsedE.verdict.status, 'pass')
 
     const piped = runCli(['evaluate', '--result', '-', '--spec', specFile], {
       input: JSON.stringify({ id: 's2', status: 'step_limit' })
     })
     assert.equal(piped.status, 0)
-    assert.equal(JSON.parse(piped.stdout).verdict.status, 'fail')
+    const parsedPiped = JSON.parse(piped.stdout)
+    assert.equal(parsedPiped.producer, 'dsh-agent-rsi/eval')
+    assert.equal(parsedPiped.verdict.status, 'fail')
 
     const viaJson = runCli(['--json'], {
       input: JSON.stringify({
@@ -683,6 +689,7 @@ test('CLI supports validate, evaluate, compare, --result -, --json, and error re
     })
     assert.equal(viaJson.status, 0)
     const parsedCmp = JSON.parse(viaJson.stdout)
+    assert.equal(parsedCmp.producer, 'dsh-agent-rsi/eval')
     assert.equal(parsedCmp.action, 'compare')
     assert.equal(parsedCmp.comparisons[0].gateChange, 'improved_to_pass')
 
@@ -690,6 +697,7 @@ test('CLI supports validate, evaluate, compare, --result -, --json, and error re
     assert.equal(bad.status, 1)
     const badJson = JSON.parse(bad.stdout)
     assert.equal(badJson.schemaVersion, 1)
+    assert.equal(badJson.producer, 'dsh-agent-rsi/eval')
     assert.match(badJson.error.message, /Unknown action/)
   })
 })

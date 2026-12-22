@@ -2,7 +2,7 @@
 
 [简体中文](PROTOCOL.zh-CN.md) · [README](README.md)
 
-Pass one UTF-8 JSON object to `dsh-eval --json` (or `dsh-rsi-eval --json`) on stdin. The Node CLI writes one JSON object on stdout. On invalid input or invocation failure, the CLI exits nonzero (`1`) and writes `{"schemaVersion":1,"error":{"message":"..."}}` to stdout.
+Pass one UTF-8 JSON object to `dsh-eval --json` (or `dsh-rsi-eval --json`) on stdin. The Node CLI writes one JSON object on stdout. On invalid input or invocation failure, the CLI exits nonzero (`1`) and writes `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}` to stdout.
 
 ```bash
 printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"}\n' | dsh-eval --json
@@ -204,17 +204,17 @@ Both top-level results and individual evaluators use the same object shape:
 
 ### `validate`
 
-Returns `schemaVersion: 1`, `action: "validate"`, `task`, `valid: true`, `evaluatorCount`, `evaluators` (summary list), and `provenance` (`specHash`, `specPath`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "validate"`, `task`, `valid: true`, `evaluatorCount`, `evaluators` (summary list), and `provenance` (`specHash`, `specPath`).
 
 ### `evaluate`
 
-Returns `schemaVersion: 1`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
 
 ### `compare`
 
 Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when specified (throwing an error if the named arm does not exist), otherwise `arms[0]`.
 
-Returns `schemaVersion: 1`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, `verdict`, `evaluators`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
 
 - `admissionVerdict`: aggregates both single-arm evaluators and pairwise evaluators for that treatment arm. Top-level `verdict` follows `baseline` and `admissionVerdict` (and `gateChange` is derived from `admissionVerdict`), so a failing `required: true` pairwise check always blocks admission while an advisory (`required: false`) pairwise error does not override an admitted `pass`.
 - `gateChange`: `"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`

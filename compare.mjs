@@ -399,6 +399,7 @@ export function compareArms(comparisonInput, loadedSpec) {
 
   return {
     schemaVersion: 1,
+    producer: 'dsh-agent-rsi/eval',
     action: 'compare',
     task: loadedSpec.spec.task ?? null,
     baseline: baseRec.name,

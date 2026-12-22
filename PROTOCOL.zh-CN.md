@@ -2,7 +2,7 @@
 
 [English](PROTOCOL.md) · [README](README.zh-CN.md)
 
-向 `dsh-eval --json`（或 `dsh-rsi-eval --json`）的标准输入传入一个 UTF-8 JSON 对象。CLI 在标准输出返回一个 JSON 对象。输入非法或执行失败时，进程以非零状态码（`1`）退出，并向标准输出写入 `{"schemaVersion":1,"error":{"message":"..."}}`。
+向 `dsh-eval --json`（或 `dsh-rsi-eval --json`）的标准输入传入一个 UTF-8 JSON 对象。CLI 在标准输出返回一个 JSON 对象。输入非法或执行失败时，进程以非零状态码（`1`）退出，并向标准输出写入 `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}`。
 
 ```bash
 printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"}\n' | dsh-eval --json
@@ -204,17 +204,17 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 
 ### `validate`
 
-返回 `schemaVersion: 1`、`action: "validate"`、`task`、`valid: true`、`evaluatorCount`、`evaluators`（摘要）与 `provenance`（`specHash`、`specPath`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "validate"`、`task`、`valid: true`、`evaluatorCount`、`evaluators`（摘要）与 `provenance`（`specHash`、`specPath`）。
 
 ### `evaluate`
 
-返回 `schemaVersion: 1`、`action: "evaluate"`、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "evaluate"`、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
 
 ### `compare`
 
 直接兼容 `dsh-replay compare` 输出的扁平 arm 结构，也兼容 `{ name, result, workspaceDiff? }` 结构。若显式传入 `comparison.baseline` 则严格校验该名称存在（不存在时直接报错）；未传时默认以 `arms[0]` 为基线。
 
-返回 `schemaVersion: 1`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、`verdict`、`evaluators`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、`verdict`、`evaluators`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
 
 - `admissionVerdict`：综合聚合该候选臂的 single-arm 与 pairwise 评测器。顶层 `verdict` 统一按 `baseline` 与 `admissionVerdict` 聚合（`gateChange` 也基于 `admissionVerdict`），确保 `required: true` 的 pairwise 失败会可靠拦截准入，而非强制（`required: false`）的 pairwise 报错不会把已通过准入的结果拉成 `error`。
 - `gateChange`：`"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`

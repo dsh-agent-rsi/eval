@@ -85,6 +85,7 @@ export function invoke(rawInput) {
   if (action === 'validate') {
     return {
       schemaVersion: 1,
+      producer: 'dsh-agent-rsi/eval',
       action: 'validate',
       task: loadedSpec.spec.task ?? null,
       valid: true,
@@ -123,7 +124,7 @@ if (isMain) {
       console.log(JSON.stringify(output))
     }
   } catch (error) {
-    console.log(JSON.stringify({ schemaVersion: 1, error: { message: error.message } }))
+    console.log(JSON.stringify({ schemaVersion: 1, producer: 'dsh-agent-rsi/eval', error: { message: error.message } }))
     process.exitCode = 1
   }
 }
