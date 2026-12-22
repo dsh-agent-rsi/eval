@@ -115,6 +115,8 @@ dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer con
 
 完整协议见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)（英文版：[PROTOCOL.md](PROTOCOL.md)）。
 
+> **多代理支持（v0.2.0+）**：`evaluate`、`compare` 与 `aggregate` 支持透传可选的 `resources.tree.*` 与 `resources.subagents.*` 摘要、输出 `resourceDeltas.tree` / `resourceDeltas.subagentCount`，并支持针对树级与子代理指标配置 `noise_gates`（缺失或 `null` 指标严格保持 `inconclusive`）。
+
 ## 本地测试
 
 ```bash

@@ -115,6 +115,8 @@ Both top-level results and individual evaluators return the same `verdict` objec
 
 See the full [JSON v1 & spec contract](PROTOCOL.md) (or [中文协议](PROTOCOL.zh-CN.md)).
 
+> **Multi-agent support (v0.2.0+)**: `evaluate`, `compare`, and `aggregate` pass through optional `resources.tree.*` and `resources.subagents.*` summaries, emit `resourceDeltas.tree` / `resourceDeltas.subagentCount`, and support `noise_gates` over tree and subagent metrics while keeping `null` values strictly `inconclusive`.
+
 ## Test from source
 
 ```bash
