@@ -118,3 +118,26 @@ jobs:
             DIST_TAG="next"
           fi
           npm publish --provenance --access public --tag "${DIST_TAG}"
+
+  notify-docs:
+    name: Trigger Docs Sync
+    needs: [publish-github, publish-npm]
+    if: ${{ always() && needs.publish-github.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch upstream-release to dsh-agent-rsi.github.io
+        env:
+          DOCS_SYNC_TOKEN: ${{ secrets.DOCS_SYNC_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${DOCS_SYNC_TOKEN}" ]]; then
+            echo "DOCS_SYNC_TOKEN is not configured; skipping immediate docs dispatch (daily schedule will pick up the release)."
+            exit 0
+          fi
+          curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DOCS_SYNC_TOKEN}" \
+            https://api.github.com/repos/dsh-agent-rsi/dsh-agent-rsi.github.io/dispatches \
+            -d "{\"event_type\":\"upstream-release\",\"client_payload\":{\"repo\":\"${SOURCE_REPO}\",\"tag\":\"${RELEASE_TAG}\"}}"
+          echo "Dispatched upstream-release for ${SOURCE_REPO}@${RELEASE_TAG}"
