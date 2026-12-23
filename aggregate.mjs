@@ -2,14 +2,14 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
-import { aggregateVerdict } from './evaluators.mjs'
+import { aggregateVerdict, validateOptionalProject } from './evaluators.mjs'
 import { evaluateNoiseGate, exactOneSidedMcNemar, summarizeBinary, summarizeNumeric } from './stats.mjs'
 
 export const TASK_PASS_RULES = Object.freeze(['all', 'majority', 'any'])
 export const NOISE_ESTIMATORS = Object.freeze(['mad', 'sd', 'se'])
 export const NOISE_DIRECTIONS = Object.freeze(['higher', 'lower'])
 
-const TOP_KEYS = new Set(['version', 'baseline', 'task_pass_rule', 'mcnemar', 'noise_gates', 'reliability_gates'])
+const TOP_KEYS = new Set(['version', 'baseline', 'task_pass_rule', 'mcnemar', 'noise_gates', 'reliability_gates', 'allow_mixed_projects'])
 const MCNEMAR_KEYS = new Set(['alpha', 'required'])
 const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'required'])
 const RELIABILITY_KEYS = new Set(['id', 'min_pass_rate', 'min_wilson_low', 'require_no_flaky', 'min_repeats', 'required'])
@@ -147,13 +147,22 @@ export function validateAggregateConfig(raw) {
     })
   }
 
+  let allowMixedProjects
+  if (raw.allow_mixed_projects !== undefined) {
+    if (typeof raw.allow_mixed_projects !== 'boolean') {
+      throw new Error('Invalid config.allow_mixed_projects: expected boolean')
+    }
+    allowMixedProjects = raw.allow_mixed_projects
+  }
+
   return {
     version: 1,
     ...(baseline !== null && { baseline }),
     task_pass_rule: taskPassRule,
     ...(mcnemar && { mcnemar }),
     ...(noiseGates.length > 0 && { noise_gates: noiseGates }),
-    ...(reliabilityGates.length > 0 && { reliability_gates: reliabilityGates })
+    ...(reliabilityGates.length > 0 && { reliability_gates: reliabilityGates }),
+    ...(allowMixedProjects !== undefined && { allow_mixed_projects: allowMixedProjects })
   }
 }
 
@@ -338,6 +347,37 @@ function extractResultId(run) {
   return null
 }
 
+function resolveAggregateProjects(tasks, allowMixedProjects) {
+  const distinctProjects = new Set()
+  let untaggedTaskCount = 0
+  let hasMixedWithinTask = false
+
+  for (const t of tasks) {
+    if (t.hasMixedWithinTask) hasMixedWithinTask = true
+    if (t.project !== null && t.project !== undefined) {
+      distinctProjects.add(t.project)
+    } else {
+      untaggedTaskCount += 1
+    }
+  }
+
+  if (distinctProjects.size === 0) {
+    return {}
+  }
+  if (distinctProjects.size === 1 && untaggedTaskCount === 0 && !hasMixedWithinTask) {
+    return { project: [...distinctProjects][0] }
+  }
+  if (!allowMixedProjects) {
+    const labels = [...distinctProjects].sort()
+    if (untaggedTaskCount > 0 || hasMixedWithinTask) labels.push('(untagged)')
+    throw new Error(`Refusing to aggregate results from mixed projects: [${labels.join(', ')}]. Set allow_mixed_projects: true to override.`)
+  }
+  return {
+    projects: [...distinctProjects].sort(),
+    untaggedTaskCount
+  }
+}
+
 function normalizeInputTasks(input) {
   let explicitBaseline = null
   let taskEntries
@@ -346,17 +386,31 @@ function normalizeInputTasks(input) {
     taskEntries = input
   } else if (isPlainObject(input)) {
     if (Array.isArray(input.tasks)) {
+      if (input.project !== undefined) {
+        throw new Error('Unknown field "project" on aggregate wrapper; set "project" on individual task entries')
+      }
       if (typeof input.baseline === 'string' && input.baseline.trim()) explicitBaseline = input.baseline
       taskEntries = input.tasks
     } else if (Array.isArray(input.runs)) {
+      if (input.project !== undefined) {
+        throw new Error('Unknown field "project" on aggregate wrapper; set "project" on individual run entries')
+      }
       if (typeof input.baseline === 'string' && input.baseline.trim()) explicitBaseline = input.baseline
       // Group flat evaluate runs by task -> group
       const byTask = new Map()
+      const projectsByTask = new Map()
       for (let i = 0; i < input.runs.length; i++) {
         const r = input.runs[i]
         if (!isPlainObject(r)) throw new Error(`Invalid runs[${i}]: expected object`)
+        const runProject = validateOptionalProject(r.project, `runs[${i}].project`)
         const taskId = typeof r.task === 'string' && r.task.trim() ? r.task.trim() : 'default'
-        if (!byTask.has(taskId)) byTask.set(taskId, [])
+        if (!byTask.has(taskId)) {
+          byTask.set(taskId, [])
+          projectsByTask.set(taskId, { nonNull: new Set(), untaggedCount: 0 })
+        }
+        const pInfo = projectsByTask.get(taskId)
+        if (runProject !== null) pInfo.nonNull.add(runProject)
+        else pInfo.untaggedCount += 1
         const group = typeof r.group === 'string' && r.group.trim()
           ? r.group.trim()
           : (typeof r.name === 'string' && r.name.trim() ? r.name.trim() : 'default')
@@ -365,7 +419,15 @@ function normalizeInputTasks(input) {
       if (byTask.size === 0) throw new Error('Aggregate input must contain at least one task result')
       return {
         explicitBaseline,
-        tasks: [...byTask.entries()].map(([taskId, arms]) => ({ taskId, baselineHint: null, arms, comparisons: [] }))
+        tasks: [...byTask.entries()].map(([taskId, arms]) => {
+          const pInfo = projectsByTask.get(taskId)
+          if (pInfo.nonNull.size > 1) {
+            throw new Error(`Conflicting project labels within task "${taskId}": ${[...pInfo.nonNull].sort().join(', ')}`)
+          }
+          const project = pInfo.nonNull.size === 1 ? [...pInfo.nonNull][0] : null
+          const hasMixedWithinTask = pInfo.nonNull.size === 1 && pInfo.untaggedCount > 0
+          return { taskId, baselineHint: null, arms, comparisons: [], project, hasMixedWithinTask }
+        })
       }
     } else if (Array.isArray(input.arms)) {
       // Single compare output: input.baseline is an arm name, resolved via baselineHint below
@@ -383,6 +445,7 @@ function normalizeInputTasks(input) {
   const tasks = taskEntries.map((entry, idx) => {
     if (!isPlainObject(entry) || !Array.isArray(entry.arms) || entry.arms.length === 0)
       throw new Error(`Invalid task entry at index ${idx}: expected object with non-empty arms array`)
+    const project = validateOptionalProject(entry.project, `tasks[${idx}].project`)
     const rawTaskId = typeof entry.taskId === 'string' && entry.taskId.trim()
       ? entry.taskId.trim()
       : (typeof entry.task === 'string' && entry.task.trim() ? entry.task.trim() : null)
@@ -398,7 +461,7 @@ function normalizeInputTasks(input) {
       baselineHint = bArm?.group ?? entry.baseline
     }
     const comparisons = Array.isArray(entry.comparisons) ? entry.comparisons : []
-    return { taskId, baselineHint, arms: entry.arms, comparisons }
+    return { taskId, baselineHint, arms: entry.arms, comparisons, project, hasMixedWithinTask: false }
   })
 
   return { explicitBaseline, tasks }
@@ -420,6 +483,7 @@ export function aggregateResults(input, loadedConfig = null) {
   const config = loadedConfig?.config ?? validateAggregateConfig({ version: 1 })
   const taskPassRule = config.task_pass_rule
   const { explicitBaseline, tasks } = normalizeInputTasks(input)
+  const projectFields = resolveAggregateProjects(tasks, config.allow_mixed_projects === true)
 
   const allGroupsSet = new Set()
   const seenResultIds = new Set()
@@ -671,6 +735,7 @@ export function aggregateResults(input, loadedConfig = null) {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
     action: 'aggregate',
+    ...projectFields,
     baseline: baselineGroup,
     taskCount: tasks.length,
     taskPassRule,

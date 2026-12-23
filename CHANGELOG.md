@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+- Stateless `project` label validation and pass-through in `evaluate` and `compare` (reducing matching labels to one task-level `project` and rejecting conflicting labels).
+- Fail-closed cross-project isolation guard in `aggregate` across all four input shapes (single compare, array, `{ tasks }`, `{ runs }`): rejects mixed or partially tagged projects by default and rejects wrapper-level `project` keys; supports opt-in `allow_mixed_projects: true` in `aggregateConfig` to emit sorted `projects[]` and `untaggedTaskCount` (preserving existing `configHash` when omitted).
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

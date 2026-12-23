@@ -1,5 +1,5 @@
 import { resolveWorkspaceDiff } from './diff.mjs'
-import { aggregateVerdict, evaluateRun, extractResources, getByPath, runExternalEvaluator } from './evaluators.mjs'
+import { aggregateVerdict, evaluateRun, extractResources, getByPath, runExternalEvaluator, validateOptionalProject } from './evaluators.mjs'
 
 const RESOURCE_FIELDS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
 const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens']
@@ -289,6 +289,36 @@ export function compareArms(comparisonInput, loadedSpec) {
   }
 
   const startedAll = Date.now()
+  const projectSet = new Set()
+  const topProject = validateOptionalProject(comparisonInput.project, 'comparison.project')
+  if (topProject !== null) projectSet.add(topProject)
+  let untaggedArmCount = 0
+  comparisonInput.arms.forEach((rawArm, idx) => {
+    let armEff = topProject
+    if (rawArm && typeof rawArm === 'object' && !Array.isArray(rawArm)) {
+      const armProject = validateOptionalProject(rawArm.project, `arms[${idx}].project`)
+      if (armProject !== null) {
+        projectSet.add(armProject)
+        armEff = armProject
+      }
+      if (rawArm.result && typeof rawArm.result === 'object' && !Array.isArray(rawArm.result)) {
+        const resProject = validateOptionalProject(rawArm.result.project, `arms[${idx}].result.project`)
+        if (resProject !== null) {
+          projectSet.add(resProject)
+          armEff = resProject
+        }
+      }
+    }
+    if (armEff === null) untaggedArmCount += 1
+  })
+  if (projectSet.size > 1) {
+    throw new Error(`Conflicting project labels in compare input: ${[...projectSet].sort().join(', ')}`)
+  }
+  if (projectSet.size === 1 && untaggedArmCount > 0) {
+    throw new Error(`Partially tagged project labels in compare input: [${[...projectSet][0]}, (untagged)]`)
+  }
+  const project = projectSet.size === 1 ? [...projectSet][0] : null
+
   const normalized = comparisonInput.arms.map(normalizeArm)
   const seenNames = new Set()
   for (const arm of normalized) {
@@ -420,6 +450,7 @@ export function compareArms(comparisonInput, loadedSpec) {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
     action: 'compare',
+    ...(project !== null && { project }),
     task: loadedSpec.spec.task ?? null,
     baseline: baseRec.name,
     verdict: { status: verdictStatus, score: null, explain },

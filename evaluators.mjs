@@ -18,6 +18,14 @@ const USAGE_FIELDS = ['inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'out
 
 const finiteOrNull = val => (typeof val === 'number' && Number.isFinite(val) ? val : null)
 
+export function validateOptionalProject(value, label = 'project') {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string' || !value.trim() || /[\r\n\0]/.test(value)) {
+    throw new Error(`Invalid ${label}: expected non-empty string`)
+  }
+  return value.trim()
+}
+
 export function extractResources(result) {
   const out = {}
   for (const field of RESOURCE_FIELDS) {
@@ -618,11 +626,13 @@ export function evaluateRun(result, loadedSpec) {
     })
   }
 
+  const project = validateOptionalProject(result?.project, 'result.project')
   const verdict = aggregateVerdict(evaluatorResults, { scoreFrom: spec.score_from ?? null })
   return {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
     action: 'evaluate',
+    ...(project !== null && { project }),
     task: spec.task ?? null,
     verdict,
     evaluators: evaluatorResults,

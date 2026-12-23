@@ -210,13 +210,13 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 
 ### `evaluate`
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "evaluate"`、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）、`resources`（规范化数值资源/Token 快照，非有限值为 `null`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "evaluate"`、可选 `project`（`result.project` 为非空字符串时透传）、`task`、`verdict`、`evaluators`（含 `id`、`type`、`required`、`durationMs`、`verdict`、`evidence`）、`resources`（规范化数值资源/Token 快照，非有限值为 `null`）与 `provenance`（`specHash`、`specPath`、`resultId`、`resultStatus`、`durationMs`）。
 
 ### `compare`
 
 直接兼容 `dsh-replay compare` 输出的扁平 arm 结构，也兼容 `{ name, result, workspaceDiff? }` 结构。若显式传入 `comparison.baseline` 则严格校验该名称存在（不存在时直接报错）；未传时默认以 `arms[0]` 为基线。
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "compare"`、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、从 `dsh-replay compare --repeats` 保留的可选 `group`/`repeat`、`verdict`、`evaluators`、`resources`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "compare"`、可选 `project`（汇总顶层与各臂的 `project` 标签，若出现不同非空项目名冲突或无顶层 `project` 时仅部分臂带标签则报错）、`task`、`baseline`、`verdict`、`arms`（每臂的 `name`、从 `dsh-replay compare --repeats` 保留的可选 `group`/`repeat`、`verdict`、`evaluators`、`resources`、`resultStatus`、`resultId`）、`comparisons`（每个候选臂的 `name`、`singleVerdict`、`pairwiseVerdict`、`admissionVerdict`、`gateChange`、`evaluatorDeltas`、`resourceDeltas`、`pareto` 及可选 `pairwise`）与 `provenance`（`specHash`、`specPath`、`parent`、`armCount`、`durationMs`）。
 
 - `admissionVerdict`：综合聚合该候选臂的 single-arm 与 pairwise 评测器。顶层 `verdict` 统一按 `baseline` 与 `admissionVerdict` 聚合（`gateChange` 也基于 `admissionVerdict`），确保 `required: true` 的 pairwise 失败会可靠拦截准入，而非强制（`required: false`）的 pairwise 报错不会把已通过准入的结果拉成 `error`。
 - `gateChange`：`"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
@@ -240,6 +240,7 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 version: 1
 baseline: baseline
 task_pass_rule: all   # all | majority | any
+allow_mixed_projects: false   # 可选布尔值；默认 false，在混入多个或部分无标签项目时 fail-closed 拒绝聚合
 
 mcnemar:
   alpha: 0.05
@@ -264,8 +265,9 @@ reliability_gates:
     required: false
 ```
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `flakyTasks`、`binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、可选 `project`（全部任务/运行共享同一项目时）或 `projects` + `untaggedTaskCount`（显式配置 `allow_mixed_projects: true` 合并多项目/部分无标签任务时）、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `flakyTasks`、`binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
 
+- **项目防混用门禁**：默认（`allow_mixed_projects: false`）下，跨任务（或 `{ runs }` 内）混入 2 个及以上不同 `project` 或混合有标签/无标签结果时会直接报错；同时拒绝 `{ tasks }` / `{ runs }` 外层包装对象上的 `project`。显式设置 `allow_mixed_projects: true` 时省略顶层 `project`，改为输出排序后的 `projects[]` 与 `untaggedTaskCount`。
 - **准入一致性**：来自 `compare` 的候选臂统一读取 `comparisons[].admissionVerdict`（综合单臂与必选 pairwise 裁判结论），避免聚合绕过必选 pairwise 否决；基线组自身重复采样保持其单臂 `verdict`。
 - **防伪重复校验**：多任务输入（`taskEntries.length > 1`）强制要求每项提供显式且唯一的非空 `taskId` 或 `task`，同时拒绝输入中出现重复的非空 `resultId`。
 - **精确单侧 McNemar 检验**：严格在**任务级配对结果**上计算（`b` = fail→pass，`c` = pass→fail），对 `nd <= 1022` 使用精确 `BigInt` 二项分布求和（消除 `alpha = 0.0625` 等精确边界的浮点误差）。在 `majority` 规则下，评测器 `error` 绝不会被计作任务 `fail`。

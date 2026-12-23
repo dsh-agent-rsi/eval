@@ -210,13 +210,13 @@ Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "validate
 
 ### `evaluate`
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "evaluate"`, `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), `resources` (normalized numeric resource/usage snapshot, non-finite values as `null`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "evaluate"`, optional `project` (propagated when `result.project` is a valid non-empty string), `task`, `verdict`, `evaluators` (each with `id`, `type`, `required`, `durationMs`, `verdict`, `evidence`), `resources` (normalized numeric resource/usage snapshot, non-finite values as `null`), and `provenance` (`specHash`, `specPath`, `resultId`, `resultStatus`, `durationMs`).
 
 ### `compare`
 
 Accepts flat arm objects produced by `dsh-replay compare` (as well as `{ name, result, workspaceDiff? }` objects). Uses `comparison.baseline` when specified (throwing an error if the named arm does not exist), otherwise `arms[0]`.
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"`, `task`, `baseline`, `verdict`, `arms` (per-arm `name`, optional `group`/`repeat` preserved from `dsh-replay compare --repeats`, `verdict`, `evaluators`, `resources`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "compare"`, optional `project` (reduced from top-level and arm `project` labels; throws if two distinct non-null project labels conflict or if arms are partially tagged without a top-level `project`), `task`, `baseline`, `verdict`, `arms` (per-arm `name`, optional `group`/`repeat` preserved from `dsh-replay compare --repeats`, `verdict`, `evaluators`, `resources`, `resultStatus`, `resultId`), `comparisons` (per treatment arm: `name`, `singleVerdict`, `pairwiseVerdict`, `admissionVerdict`, `gateChange`, `evaluatorDeltas`, `resourceDeltas`, `pareto`, and optional `pairwise`), and `provenance` (`specHash`, `specPath`, `parent`, `armCount`, `durationMs`).
 
 - `admissionVerdict`: aggregates both single-arm evaluators and pairwise evaluators for that treatment arm. Top-level `verdict` follows `baseline` and `admissionVerdict` (and `gateChange` is derived from `admissionVerdict`), so a failing `required: true` pairwise check always blocks admission while an advisory (`required: false`) pairwise error does not override an admitted `pass`.
 - `gateChange`: `"maintained_pass" | "improved_to_pass" | "regressed_from_pass" | "still_failing" | "error_or_inconclusive"`
@@ -240,6 +240,7 @@ Optional YAML/JSON config (`version: 1`, unknown keys rejected):
 version: 1
 baseline: baseline
 task_pass_rule: all   # all | majority | any
+allow_mixed_projects: false   # optional boolean; default false fails closed on mixed or partially tagged projects
 
 mcnemar:
   alpha: 0.05
@@ -264,8 +265,9 @@ reliability_gates:
     required: false
 ```
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "aggregate"`, `baseline`, `taskCount`, `taskPassRule`, `verdict`, `groups` (per-group `flakyTasks`, `binary` with `passRate`, `strictPassRate`, `passAll`, `flaky`, `wilson95`, `taskBinary`, `scores`, `resources`, and `perTask` breakdown with `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`), `comparisons` (per treatment group vs baseline: `verdict`, task-level `mcnemar` with exact one-sided `pValue`, `underpowered`, `significant`, `status`, and evaluated `gates`), and `provenance` (`configHash`, `configPath`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "aggregate"`, optional `project` (when all tasks/runs share one project) or `projects` + `untaggedTaskCount` (when `allow_mixed_projects: true` and multiple or partially tagged projects are combined), `baseline`, `taskCount`, `taskPassRule`, `verdict`, `groups` (per-group `flakyTasks`, `binary` with `passRate`, `strictPassRate`, `passAll`, `flaky`, `wilson95`, `taskBinary`, `scores`, `resources`, and `perTask` breakdown with `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`), `comparisons` (per treatment group vs baseline: `verdict`, task-level `mcnemar` with exact one-sided `pValue`, `underpowered`, `significant`, `status`, and evaluated `gates`), and `provenance` (`configHash`, `configPath`, `durationMs`).
 
+- **Project isolation guard**: By default (`allow_mixed_projects: false`), mixing 2+ distinct projects or mixing tagged and untagged entries across tasks (or within `{ runs }`) throws an error; wrapper-level `project` on `{ tasks }` / `{ runs }` is rejected. Setting `allow_mixed_projects: true` omits top-level `project` and emits sorted `projects[]` and `untaggedTaskCount`.
 - **Admission integrity**: Treatment arms from `compare` inputs use `comparisons[].admissionVerdict` (combining single-arm + required pairwise judges) rather than single-arm `arms[].verdict`, while baseline repeats keep their single-arm `verdict`.
 - **Anti-duplication**: Multi-task inputs (`taskEntries.length > 1`) require an explicit, unique, non-empty `taskId` or `task` on every entry, and duplicate non-empty `resultId` values across arms/runs are rejected.
 - **Exact one-sided McNemar** operates strictly on **task-level paired outcomes** (`b` = fail→pass, `c` = pass→fail), using exact `BigInt` binomial summation for `nd <= 1022` (no floating-point drift at exact boundaries such as `alpha = 0.0625`). Evaluator `error` runs are never counted as task `fail` under `majority`.

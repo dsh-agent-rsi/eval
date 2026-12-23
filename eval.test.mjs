@@ -1553,6 +1553,125 @@ test('multi-agent tree and subagents resources, deltas, metric gates, and aggreg
   assert.equal(aggNull.comparisons[0].gates[0].verdict.status, 'inconclusive')
 })
 
+test('evaluate, compare, and aggregate propagate project labels and guard against mixed projects across all input shapes', () => {
+  const spec = loadSpec({
+    version: 1,
+    task: 't-proj',
+    evaluators: [
+      { id: 'done', type: 'metric', field: 'status', equals: 'completed', required: true }
+    ]
+  })
+
+  // 1. evaluateRun: omits project when absent, propagates when valid, rejects invalid values
+  const evalPlain = evaluateRun({ id: 'r1', status: 'completed' }, spec)
+  assert.equal('project' in evalPlain, false)
+  const evalProj = evaluateRun({ id: 'r2', status: 'completed', project: 'synth-speed' }, spec)
+  assert.equal(evalProj.project, 'synth-speed')
+  assert.throws(() => evaluateRun({ id: 'r3', status: 'completed', project: '   ' }, spec), /Invalid result\.project/)
+  assert.throws(() => evaluateRun({ id: 'r4', status: 'completed', project: 123 }, spec), /Invalid result\.project/)
+  assert.throws(() => evaluateRun({ id: 'r5', status: 'completed', project: 'a\nb' }, spec), /Invalid result\.project/)
+
+  // 2. compareArms: reduces matching labels (including tagged + untagged arms) and rejects conflicts
+  const cmpSame = compareArms({
+    project: 'synth-speed',
+    arms: [
+      { name: 'baseline', id: 'b1', status: 'completed', project: 'synth-speed' },
+      { name: 'treat', id: 't1', status: 'completed' }
+    ]
+  }, spec)
+  assert.equal(cmpSame.project, 'synth-speed')
+
+  const cmpPlain = compareArms({
+    arms: [
+      { name: 'baseline', id: 'b2', status: 'completed' },
+      { name: 'treat', id: 't2', status: 'completed' }
+    ]
+  }, spec)
+  assert.equal('project' in cmpPlain, false)
+
+  assert.throws(() => compareArms({
+    project: 'synth-speed',
+    arms: [
+      { name: 'baseline', id: 'b3', status: 'completed', project: 'synth-speed' },
+      { name: 'treat', id: 't3', status: 'completed', project: 'synth-bugfix' }
+    ]
+  }, spec), /Conflicting project labels/)
+
+  assert.throws(() => compareArms({
+    arms: [
+      { name: 'baseline', id: 'b4', status: 'completed', project: 'synth-speed' },
+      { name: 'treat', id: 't4', status: 'completed' }
+    ]
+  }, spec), /Partially tagged project labels/)
+
+  // 3. aggregateResults across all 4 input shapes
+  const mkTaskCmp = (taskId, project, suffix) => compareArms({
+    ...(project !== undefined && { project }),
+    arms: [
+      { name: 'baseline', id: `b-${suffix}`, status: 'completed', ...(project !== undefined && { project }) },
+      { name: 'treat', id: `t-${suffix}`, status: 'completed', ...(project !== undefined && { project }) }
+    ]
+  }, loadSpec({ version: 1, task: taskId, evaluators: [{ id: 'done', type: 'metric', field: 'status', equals: 'completed', required: true }] }))
+
+  // Single compare shape
+  const aggSingle = aggregateResults(mkTaskCmp('t1', 'synth-speed', 's1'))
+  assert.equal(aggSingle.project, 'synth-speed')
+  assert.equal('projects' in aggSingle, false)
+
+  // Array shape (same project)
+  const aggArr = aggregateResults([mkTaskCmp('t1', 'synth-speed', 'a1'), mkTaskCmp('t2', 'synth-speed', 'a2')])
+  assert.equal(aggArr.project, 'synth-speed')
+
+  // Array shape (2 distinct projects -> fail closed)
+  assert.throws(
+    () => aggregateResults([mkTaskCmp('t1', 'synth-speed', 'm1'), mkTaskCmp('t2', 'synth-bugfix', 'm2')]),
+    /Refusing to aggregate results from mixed projects: \[synth-bugfix, synth-speed\]/
+  )
+
+  // { tasks } shape (tagged + untagged -> fail closed)
+  assert.throws(
+    () => aggregateResults({ tasks: [mkTaskCmp('t1', 'synth-speed', 'u1'), mkTaskCmp('t2', undefined, 'u2')] }),
+    /Refusing to aggregate results from mixed projects: \[synth-speed, \(untagged\)\]/
+  )
+
+  // Wrapper-level project rejected on { tasks } and { runs }
+  assert.throws(
+    () => aggregateResults({ project: 'synth-speed', tasks: [mkTaskCmp('t1', 'synth-speed', 'w1')] }),
+    /Unknown field "project" on aggregate wrapper/
+  )
+  assert.throws(
+    () => aggregateResults({ project: 'synth-speed', runs: [{ ...evalProj, group: 'baseline', resultId: 'wr1' }] }),
+    /Unknown field "project" on aggregate wrapper/
+  )
+
+  // allow_mixed_projects: true emits sorted projects[] + untaggedTaskCount
+  const mixedCfg = loadAggregateConfig({ version: 1, allow_mixed_projects: true })
+  const aggMixed = aggregateResults(
+    { tasks: [mkTaskCmp('t1', 'synth-speed', 'x1'), mkTaskCmp('t2', 'synth-bugfix', 'x2'), mkTaskCmp('t3', undefined, 'x3')] },
+    mixedCfg
+  )
+  assert.equal('project' in aggMixed, false)
+  assert.deepEqual(aggMixed.projects, ['synth-bugfix', 'synth-speed'])
+  assert.equal(aggMixed.untaggedTaskCount, 1)
+
+  // { runs } shape: uniform project passes, within-task conflict throws, tagged+untagged fails closed
+  const runA1 = { ...evaluateRun({ id: 'ra1', status: 'completed', project: 'synth-speed' }, spec), task: 't1', group: 'baseline' }
+  const runA2 = { ...evaluateRun({ id: 'ra2', status: 'completed', project: 'synth-speed' }, spec), task: 't1', group: 'treat' }
+  const aggRunsOk = aggregateResults({ runs: [runA1, runA2] })
+  assert.equal(aggRunsOk.project, 'synth-speed')
+
+  const runB2 = { ...evaluateRun({ id: 'rb2', status: 'completed', project: 'synth-bugfix' }, spec), task: 't1', group: 'treat' }
+  assert.throws(() => aggregateResults({ runs: [runA1, runB2] }), /Conflicting project labels within task "t1"/)
+
+  const runUntagged = { ...evaluateRun({ id: 'ru2', status: 'completed' }, spec), task: 't1', group: 'treat' }
+  assert.throws(() => aggregateResults({ runs: [runA1, runUntagged] }), /Refusing to aggregate results from mixed projects/)
+
+  // allow_mixed_projects omitted preserves identical configHash
+  const cfgDefault = loadAggregateConfig({ version: 1 })
+  assert.equal('allow_mixed_projects' in cfgDefault.config, false)
+  assert.throws(() => validateAggregateConfig({ version: 1, allow_mixed_projects: 'yes' }), /expected boolean/)
+})
+
 
 
 
