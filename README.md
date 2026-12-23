@@ -21,9 +21,9 @@
 
 # DSH Eval
 
-Evaluate and compare [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) results with declarative YAML/JSON specs and structured, uniform verdicts.
+The **objective experimental feedback and independent verification tool** of [DSH Agent RSI](https://github.com/dsh-agent-rsi) — an AI-first, agent-native experimental infrastructure for recursive self-improvement ([Design Philosophy](https://dsh-agent-rsi.github.io/introduction/design-philosophy.html)).
 
-Replay tells you *what* an agent did and *how much* it cost. Eval tells you whether the change actually *worked* — without forcing an arbitrary composite score across quality, cost, and latency.
+Evaluate and compare [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) results with declarative YAML/JSON specs and structured, uniform verdicts. Replay tells an agent *what* happened and *how much* it cost. Eval tells it whether the change actually *worked* — distinguishing quality gains, cost changes, regressions, noise, and insufficient evidence to guard against reward hacking, without forcing an arbitrary composite score.
 
 > Built-in evaluators (`metric`, `diff`, `command`) are deterministic and carry no model SDK dependencies. Extend with trajectory checks, LLM-as-judge, or pairwise preference checks via the `external` stdin/stdout JSON contract.
 

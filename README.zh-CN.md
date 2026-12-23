@@ -21,9 +21,9 @@
 
 # DSH Eval
 
-用声明式 YAML/JSON 评测配置与统一的 `verdict` 结构，对 [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) 的运行结果进行评测与多臂对比。
+[DSH Agent RSI](https://github.com/dsh-agent-rsi)（AI-first、Agent-native 递归自我改进实验基础设施）的**客观实验反馈与独立验证工具**（详见[设计理念](https://dsh-agent-rsi.github.io/zh-CN/introduction/design-philosophy.html)）。
 
-Replay 回答「Agent 做了什么、花了多少资源」，Eval 回答「修改之后是否真的做得更好」——并且默认不强行揉出一个综合总分，保留各维度的原始结果与帕累托关系。
+用声明式 YAML/JSON 评测配置与统一的 `verdict` 结构，对 [DeepSeek Harness Replay](https://github.com/dsh-agent-rsi/replay) 的运行结果进行评测与多臂对比。Replay 回答「发生了什么、花了多少资源」，Eval 回答「修改是否真的有效」——区分质量提升、成本变化、退化、随机波动与证据不足，防止奖励投机，并默认不强行揉出综合总分。
 
 > 内置评测器（`metric`、`diff`、`command`）完全确定性且零模型 SDK 依赖；轨迹检查、LLM-as-Judge、Pairwise 对比通过标准的 `external` stdin/stdout JSON 协议无侵入扩展。
 
