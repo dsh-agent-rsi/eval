@@ -246,6 +246,14 @@ mcnemar:
   alpha: 0.05
   required: true
 
+regression_gate:
+  max_rate: 0               # max regressedCount / baselinePassCount (pass -> fail)
+  max_strict_rate: 0        # max nonPassFromPassCount / strictBaselinePassCount (pass -> fail | inconclusive)
+  max_count: 0              # max pass -> fail task count
+  max_non_pass_from_pass: 0 # max pass -> fail | inconclusive task count
+  require_complete_pairs: true
+  required: true
+
 noise_gates:
   - id: quality-gain
     metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field> | resources.tree.<field> | resources.tree.usage.<field> | resources.subagents.<field>
@@ -259,17 +267,20 @@ noise_gates:
 reliability_gates:
   - id: stability
     min_pass_rate: 0.8
+    min_strict_pass_rate: 0.8
     min_wilson_low: 0.5
+    max_errors: 0
+    max_inconclusive_rate: 0
     require_no_flaky: false
     min_repeats: 3
     required: false
 ```
 
-Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "aggregate"`, optional `project` (when all tasks/runs share one project) or `projects` + `untaggedTaskCount` (when `allow_mixed_projects: true` and multiple or partially tagged projects are combined), `baseline`, `taskCount`, `taskPassRule`, `verdict`, `groups` (per-group `flakyTasks`, `binary` with `passRate`, `strictPassRate`, `passAll`, `flaky`, `wilson95`, `taskBinary`, `scores`, `resources`, and `perTask` breakdown with `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`), `comparisons` (per treatment group vs baseline: `verdict`, task-level `mcnemar` with exact one-sided `pValue`, `underpowered`, `significant`, `status`, and evaluated `gates`), and `provenance` (`configHash`, `configPath`, `durationMs`).
+Returns `schemaVersion: 1`, `producer: "dsh-agent-rsi/eval"`, `action: "aggregate"`, optional `project` (when all tasks/runs share one project) or `projects` + `untaggedTaskCount` (when `allow_mixed_projects: true` and multiple or partially tagged projects are combined), `baseline`, `taskCount`, `taskPassRule`, `verdict`, `groups` (per-group `flakyTasks`, `binary` with `passRate`, `strictPassRate`, `passAll`, `flaky`, `wilson95`, `taskBinary`, `scores`, `resources`, and `perTask` breakdown with `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`), `comparisons` (per treatment group vs baseline: `verdict`, task-level `mcnemar` with exact one-sided `pValue`, `underpowered`, `significant`, `status`, paired `regression` summary with `completePairs`, `baselinePassCount`, `strictBaselinePassCount`, `regressedCount`, `nonPassFromPassCount`, `fixedCount`, `regressionRate`, `strictRegressionRate`, `regressedTaskIds`, `nonPassFromPassTaskIds`, `fixedTaskIds`, and evaluated `gates`), and `provenance` (`configHash`, `configPath`, `durationMs`).
 
 - **Project isolation guard**: By default (`allow_mixed_projects: false`), mixing 2+ distinct projects or mixing tagged and untagged entries across tasks (or within `{ runs }`) throws an error; wrapper-level `project` on `{ tasks }` / `{ runs }` is rejected. Setting `allow_mixed_projects: true` omits top-level `project` and emits sorted `projects[]` and `untaggedTaskCount`.
-- **Admission integrity**: Treatment arms from `compare` inputs use `comparisons[].admissionVerdict` (combining single-arm + required pairwise judges) rather than single-arm `arms[].verdict`, while baseline repeats keep their single-arm `verdict`.
+- **Admission integrity & error guard**: Treatment arms from `compare` inputs use `comparisons[].admissionVerdict` (combining single-arm + required pairwise judges) rather than single-arm `arms[].verdict`, while baseline repeats keep their single-arm `verdict`. Configured gates cannot mask evaluation `error` runs as `pass`: unless a required `reliability_gate` explicitly allows the observed count via `max_errors`, any treatment (or A/A) `binary.error > 0` yields `verdict.status: "error"`.
 - **Anti-duplication**: Multi-task inputs (`taskEntries.length > 1`) require an explicit, unique, non-empty `taskId` or `task` on every entry, and duplicate non-empty `resultId` values across arms/runs are rejected.
 - **Exact one-sided McNemar** operates strictly on **task-level paired outcomes** (`b` = fail→pass, `c` = pass→fail), using exact `BigInt` binomial summation for `nd <= 1022` (no floating-point drift at exact boundaries such as `alpha = 0.0625`). Evaluator `error` runs are never counted as task `fail` under `majority`.
 - **Noise gates** evaluate strictly on **paired tasks shared by baseline and treatment** (`pairedTasks === 0` yields `"inconclusive"`), using decisive run-level samples consistently across `passRate`, `verdict.score`, `evaluator:<id>.score`, `pairwise:<id>.score`, and `resources.*`.
-- **Group flakiness & single-group A/A**: Group-level `binary.flaky` reflects whether at least one task had inconsistent repeats (`flakyTasks > 0`), never cross-task difficulty differences. Single-group inputs return `comparisons: []` and still evaluate `reliability_gates`, while never silently passing if a required `mcnemar` or `noise_gates` check cannot run (`"inconclusive"`).
+- **Group flakiness & single-group A/A**: Group-level `binary.flaky` reflects whether at least one task had inconsistent repeats (`flakyTasks > 0`), never cross-task difficulty differences. Single-group inputs return `comparisons: []` and still evaluate `reliability_gates`, while never silently passing if a required `mcnemar`, `regression_gate`, or `noise_gates` check cannot run (`"inconclusive"`).

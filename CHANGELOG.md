@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- Paired `regression` summary on every `aggregate` comparison (`pairedTasks`, `excludedTasks`, `unpairedBaselineTasks`, `unpairedTreatmentTasks`, `completePairs`, `baselinePassCount`, `strictBaselinePassCount`, `regressedCount`, `nonPassFromPassCount`, `fixedCount`, `regressionRate`, `strictRegressionRate`, `regressedTaskIds`, `nonPassFromPassTaskIds`, `fixedTaskIds`).
+- Optional `regression_gate` in `aggregateConfig` (`max_rate`, `max_strict_rate`, `max_count`, `max_non_pass_from_pass`, `require_complete_pairs`, `required`) and integrity fields in `reliability_gates` (`min_strict_pass_rate`, `max_errors`, `max_inconclusive_rate`); omitting them preserves existing `configHash` values.
+
+### Fixed
+- Prevented configured `aggregate` gates (e.g., `reliability_gates` checking decisive `passRate`) from masking treatment/A-A evaluation `error` runs as `pass`: unless a required `reliability_gate` explicitly permits the observed error count via `max_errors`, any `error` run now produces `status: "error"`.
+
 ## [0.2.1] - 2026-12-23
 
 ### Added

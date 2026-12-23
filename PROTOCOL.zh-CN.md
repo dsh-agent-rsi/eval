@@ -246,6 +246,14 @@ mcnemar:
   alpha: 0.05
   required: true
 
+regression_gate:
+  max_rate: 0               # regressedCount / baselinePassCount 上限（pass -> fail）
+  max_strict_rate: 0        # nonPassFromPassCount / strictBaselinePassCount 上限（pass -> fail | inconclusive）
+  max_count: 0              # pass -> fail 任务数上限
+  max_non_pass_from_pass: 0 # pass -> fail | inconclusive 任务数上限
+  require_complete_pairs: true
+  required: true
+
 noise_gates:
   - id: quality-gain
     metric: verdict.score   # passRate | verdict.score | evaluator:<id>.score | resources.<field> | resources.usage.<field> | resources.tree.<field> | resources.tree.usage.<field> | resources.subagents.<field>
@@ -259,17 +267,20 @@ noise_gates:
 reliability_gates:
   - id: stability
     min_pass_rate: 0.8
+    min_strict_pass_rate: 0.8
     min_wilson_low: 0.5
+    max_errors: 0
+    max_inconclusive_rate: 0
     require_no_flaky: false
     min_repeats: 3
     required: false
 ```
 
-返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、可选 `project`（全部任务/运行共享同一项目时）或 `projects` + `untaggedTaskCount`（显式配置 `allow_mixed_projects: true` 合并多项目/部分无标签任务时）、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `flakyTasks`、`binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar` 及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
+返回 `schemaVersion: 1`、`producer: "dsh-agent-rsi/eval"`、`action: "aggregate"`、可选 `project`（全部任务/运行共享同一项目时）或 `projects` + `untaggedTaskCount`（显式配置 `allow_mixed_projects: true` 合并多项目/部分无标签任务时）、`baseline`、`taskCount`、`taskPassRule`、`verdict`、`groups`（每组含 `flakyTasks`、`binary`：`passRate`、`strictPassRate`、`passAll`、`flaky`、`wilson95`；`taskBinary`；`scores`；`resources`；以及按任务拆分的 `perTask`，连续指标含 `mean`/`median`/`min`/`max`/`range`/`sd`/`se`/`mad`/`iqr`）、`comparisons`（每个候选组相对基线的 `verdict`、跨任务精确单侧 `mcnemar`、配对 `regression` 汇总含 `completePairs`、`baselinePassCount`、`strictBaselinePassCount`、`regressedCount`、`nonPassFromPassCount`、`fixedCount`、`regressionRate`、`strictRegressionRate`、`regressedTaskIds`、`nonPassFromPassTaskIds`、`fixedTaskIds`，以及评估后的 `gates`）与 `provenance`（`configHash`、`configPath`、`durationMs`）。
 
 - **项目防混用门禁**：默认（`allow_mixed_projects: false`）下，跨任务（或 `{ runs }` 内）混入 2 个及以上不同 `project` 或混合有标签/无标签结果时会直接报错；同时拒绝 `{ tasks }` / `{ runs }` 外层包装对象上的 `project`。显式设置 `allow_mixed_projects: true` 时省略顶层 `project`，改为输出排序后的 `projects[]` 与 `untaggedTaskCount`。
-- **准入一致性**：来自 `compare` 的候选臂统一读取 `comparisons[].admissionVerdict`（综合单臂与必选 pairwise 裁判结论），避免聚合绕过必选 pairwise 否决；基线组自身重复采样保持其单臂 `verdict`。
+- **准入一致性与错误拦截**：来自 `compare` 的候选臂统一读取 `comparisons[].admissionVerdict`（综合单臂与必选 pairwise 裁判结论），避免聚合绕过必选 pairwise 否决；基线组自身重复采样保持其单臂 `verdict`。已配置的门禁绝不能将评测 `error` 掩盖成 `pass`：除非必选 `reliability_gate` 通过 `max_errors` 显式允许当前错误数，否则候选组（或单组 A/A）出现 `binary.error > 0` 一律返回 `verdict.status: "error"`。
 - **防伪重复校验**：多任务输入（`taskEntries.length > 1`）强制要求每项提供显式且唯一的非空 `taskId` 或 `task`，同时拒绝输入中出现重复的非空 `resultId`。
 - **精确单侧 McNemar 检验**：严格在**任务级配对结果**上计算（`b` = fail→pass，`c` = pass→fail），对 `nd <= 1022` 使用精确 `BigInt` 二项分布求和（消除 `alpha = 0.0625` 等精确边界的浮点误差）。在 `majority` 规则下，评测器 `error` 绝不会被计作任务 `fail`。
 - **Noise 门控**：严格只在基线与候选**共同完成的配对任务**上计算（`pairedTasks === 0` 返回 `inconclusive`），并在 `passRate`、`verdict.score`、`evaluator:<id>.score`、`pairwise:<id>.score`、`resources.*` 上统一以有效运行样本为单位。
-- **组级 `flaky` 与单组 A/A**：组级 `binary.flaky` 仅表示至少有一个任务在重复采样中出现波动（`flakyTasks > 0`），不把跨任务难易差异误判为不稳定。单组输入返回 `comparisons: []` 并照常校验 `reliability_gates`，若配置了必选的 `mcnemar` 或 `noise_gates` 绝不会静默返回 `pass`（返回 `inconclusive`）。
+- **组级 `flaky` 与单组 A/A**：组级 `binary.flaky` 仅表示至少有一个任务在重复采样中出现波动（`flakyTasks > 0`），不把跨任务难易差异误判为不稳定。单组输入返回 `comparisons: []` 并照常校验 `reliability_gates`，若配置了必选的 `mcnemar`、`regression_gate` 或 `noise_gates` 绝不会静默返回 `pass`（返回 `inconclusive`）。

@@ -9,10 +9,11 @@ export const TASK_PASS_RULES = Object.freeze(['all', 'majority', 'any'])
 export const NOISE_ESTIMATORS = Object.freeze(['mad', 'sd', 'se'])
 export const NOISE_DIRECTIONS = Object.freeze(['higher', 'lower'])
 
-const TOP_KEYS = new Set(['version', 'baseline', 'task_pass_rule', 'mcnemar', 'noise_gates', 'reliability_gates', 'allow_mixed_projects'])
+const TOP_KEYS = new Set(['version', 'baseline', 'task_pass_rule', 'mcnemar', 'regression_gate', 'noise_gates', 'reliability_gates', 'allow_mixed_projects'])
 const MCNEMAR_KEYS = new Set(['alpha', 'required'])
+const REGRESSION_GATE_KEYS = new Set(['max_rate', 'max_strict_rate', 'max_count', 'max_non_pass_from_pass', 'require_complete_pairs', 'required'])
 const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'required'])
-const RELIABILITY_KEYS = new Set(['id', 'min_pass_rate', 'min_wilson_low', 'require_no_flaky', 'min_repeats', 'required'])
+const RELIABILITY_KEYS = new Set(['id', 'min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_errors', 'max_inconclusive_rate', 'require_no_flaky', 'min_repeats', 'required'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
 const RESOURCE_KEYS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
@@ -81,6 +82,44 @@ export function validateAggregateConfig(raw) {
     mcnemar = { alpha, required }
   }
 
+  let regressionGate = null
+  if (raw.regression_gate !== undefined) {
+    if (!isPlainObject(raw.regression_gate)) throw new Error('Invalid config.regression_gate: expected object')
+    checkAllowedKeys(raw.regression_gate, REGRESSION_GATE_KEYS, 'config.regression_gate')
+    if (seenIds.has('regression_gate')) throw new Error('Duplicate gate id: regression_gate')
+    seenIds.add('regression_gate')
+    const out = {}
+    let ruleCount = 0
+    for (const field of ['max_rate', 'max_strict_rate']) {
+      if (raw.regression_gate[field] !== undefined) {
+        if (typeof raw.regression_gate[field] !== 'number' || !Number.isFinite(raw.regression_gate[field]) || raw.regression_gate[field] < 0 || raw.regression_gate[field] > 1)
+          throw new Error(`Invalid config.regression_gate.${field}: expected finite number between 0 and 1`)
+        out[field] = raw.regression_gate[field]
+        ruleCount++
+      }
+    }
+    for (const field of ['max_count', 'max_non_pass_from_pass']) {
+      if (raw.regression_gate[field] !== undefined) {
+        if (!Number.isSafeInteger(raw.regression_gate[field]) || raw.regression_gate[field] < 0)
+          throw new Error(`Invalid config.regression_gate.${field}: expected non-negative integer`)
+        out[field] = raw.regression_gate[field]
+        ruleCount++
+      }
+    }
+    if (raw.regression_gate.require_complete_pairs !== undefined) {
+      if (typeof raw.regression_gate.require_complete_pairs !== 'boolean')
+        throw new Error('Invalid config.regression_gate.require_complete_pairs: expected boolean')
+      out.require_complete_pairs = raw.regression_gate.require_complete_pairs
+      ruleCount++
+    }
+    if (ruleCount === 0)
+      throw new Error('Invalid config.regression_gate: specify at least one rule')
+    const required = raw.regression_gate.required ?? false
+    if (typeof required !== 'boolean')
+      throw new Error('Invalid config.regression_gate.required: expected boolean')
+    regressionGate = { ...out, required }
+  }
+
   let noiseGates = []
   if (raw.noise_gates !== undefined) {
     if (!Array.isArray(raw.noise_gates)) throw new Error('Invalid config.noise_gates: expected array')
@@ -121,13 +160,19 @@ export function validateAggregateConfig(raw) {
       const id = assertId(entry.id, seenIds, ctx)
       const out = { id }
       let ruleCount = 0
-      for (const field of ['min_pass_rate', 'min_wilson_low']) {
+      for (const field of ['min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_inconclusive_rate']) {
         if (entry[field] !== undefined) {
           if (typeof entry[field] !== 'number' || !Number.isFinite(entry[field]) || entry[field] < 0 || entry[field] > 1)
             throw new Error(`Invalid ${ctx}.${field}: expected number between 0 and 1`)
           out[field] = entry[field]
           ruleCount++
         }
+      }
+      if (entry.max_errors !== undefined) {
+        if (!Number.isSafeInteger(entry.max_errors) || entry.max_errors < 0)
+          throw new Error(`Invalid ${ctx}.max_errors: expected non-negative integer`)
+        out.max_errors = entry.max_errors
+        ruleCount++
       }
       if (entry.require_no_flaky !== undefined) {
         if (typeof entry.require_no_flaky !== 'boolean')
@@ -136,7 +181,7 @@ export function validateAggregateConfig(raw) {
         ruleCount++
       }
       if (ruleCount === 0)
-        throw new Error(`Invalid ${ctx}: specify at least one of min_pass_rate, min_wilson_low, or require_no_flaky`)
+        throw new Error(`Invalid ${ctx}: specify at least one of min_pass_rate, min_strict_pass_rate, min_wilson_low, max_errors, max_inconclusive_rate, or require_no_flaky`)
       const minRepeats = entry.min_repeats ?? 1
       if (!Number.isSafeInteger(minRepeats) || minRepeats < 1)
         throw new Error(`Invalid ${ctx}.min_repeats: expected integer >= 1`)
@@ -160,6 +205,7 @@ export function validateAggregateConfig(raw) {
     ...(baseline !== null && { baseline }),
     task_pass_rule: taskPassRule,
     ...(mcnemar && { mcnemar }),
+    ...(regressionGate && { regression_gate: regressionGate }),
     ...(noiseGates.length > 0 && { noise_gates: noiseGates }),
     ...(reliabilityGates.length > 0 && { reliability_gates: reliabilityGates }),
     ...(allowMixedProjects !== undefined && { allow_mixed_projects: allowMixedProjects })
@@ -292,7 +338,89 @@ function resolveMetricSeriesFromRuns(runs, metric) {
 function evaluateReliabilityGate(groupSummary, gate) {
   const b = groupSummary.binary
   const flakyTasks = groupSummary.flakyTasks ?? 0
-  if (b.decisive < gate.min_repeats) {
+  if (gate.max_errors !== undefined && (b.error ?? 0) > gate.max_errors) {
+    return {
+      id: gate.id,
+      type: 'reliability_gate',
+      required: gate.required,
+      verdict: {
+        status: 'error',
+        score: null,
+        explain: `Reliability errored: ${b.error} evaluation error(s) > max_errors ${gate.max_errors}.`
+      },
+      evidence: {
+        total: b.total,
+        pass: b.pass,
+        fail: b.fail,
+        error: b.error,
+        inconclusive: b.inconclusive,
+        skipped: b.skipped,
+        decisive: b.decisive,
+        passRate: b.passRate,
+        strictPassRate: b.strictPassRate,
+        wilson95: b.wilson95,
+        flaky: b.flaky,
+        flakyTasks
+      }
+    }
+  }
+  const needsDecisive =
+    gate.min_pass_rate !== undefined ||
+    gate.min_wilson_low !== undefined ||
+    gate.require_no_flaky !== undefined
+  const inconclusiveCount = (b.inconclusive ?? 0) + (b.skipped ?? 0)
+  const inconclusiveRate = b.total > 0 ? inconclusiveCount / b.total : null
+  const evidence = {
+    total: b.total,
+    pass: b.pass,
+    fail: b.fail,
+    error: b.error ?? 0,
+    inconclusive: b.inconclusive ?? 0,
+    skipped: b.skipped ?? 0,
+    inconclusiveRate,
+    decisive: b.decisive,
+    passRate: b.passRate,
+    strictPassRate: b.strictPassRate,
+    wilson95: b.wilson95,
+    flaky: b.flaky,
+    flakyTasks
+  }
+
+  if (b.total < gate.min_repeats) {
+    return {
+      id: gate.id,
+      type: 'reliability_gate',
+      required: gate.required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: `Insufficient total repeats for "${gate.id}" (${b.total} < min_repeats ${gate.min_repeats}).`
+      },
+      evidence
+    }
+  }
+
+  const reasons = []
+  if (gate.min_strict_pass_rate !== undefined && (b.strictPassRate === null || b.strictPassRate < gate.min_strict_pass_rate)) {
+    reasons.push(`strictPassRate ${b.strictPassRate === null ? 'N/A' : b.strictPassRate.toFixed(3)} < ${gate.min_strict_pass_rate}`)
+  }
+  if (gate.max_inconclusive_rate !== undefined && (inconclusiveRate === null || inconclusiveRate > gate.max_inconclusive_rate)) {
+    reasons.push(`inconclusiveRate ${inconclusiveRate === null ? 'N/A' : inconclusiveRate.toFixed(3)} > ${gate.max_inconclusive_rate}`)
+  }
+  if (needsDecisive && b.decisive < gate.min_repeats) {
+    if (reasons.length > 0) {
+      return {
+        id: gate.id,
+        type: 'reliability_gate',
+        required: gate.required,
+        verdict: {
+          status: 'fail',
+          score: b.strictPassRate ?? b.passRate,
+          explain: `Reliability failed: ${reasons.join('; ')}.`
+        },
+        evidence
+      }
+    }
     return {
       id: gate.id,
       type: 'reliability_gate',
@@ -302,10 +430,9 @@ function evaluateReliabilityGate(groupSummary, gate) {
         score: null,
         explain: `Insufficient decisive repeats for "${gate.id}" (${b.decisive} < min_repeats ${gate.min_repeats}).`
       },
-      evidence: { decisive: b.decisive, minRepeats: gate.min_repeats, passRate: b.passRate, wilson95: b.wilson95, flaky: b.flaky, flakyTasks }
+      evidence
     }
   }
-  const reasons = []
   if (gate.min_pass_rate !== undefined && b.passRate < gate.min_pass_rate) {
     reasons.push(`passRate ${b.passRate.toFixed(3)} < ${gate.min_pass_rate}`)
   }
@@ -322,21 +449,106 @@ function evaluateReliabilityGate(groupSummary, gate) {
     required: gate.required,
     verdict: {
       status: passed ? 'pass' : 'fail',
-      score: b.passRate,
+      score: b.passRate ?? b.strictPassRate,
       explain: passed
-        ? `Reliability satisfied (${b.pass}/${b.total} passed, wilson95.low=${(b.wilson95?.low ?? 0).toFixed(3)}).`
+        ? `Reliability satisfied (${b.pass}/${b.total} passed, strictPassRate=${b.strictPassRate === null ? 'N/A' : b.strictPassRate.toFixed(3)}, wilson95.low=${(b.wilson95?.low ?? 0).toFixed(3)}).`
         : `Reliability failed: ${reasons.join('; ')}.`
     },
-    evidence: {
-      total: b.total,
-      pass: b.pass,
-      fail: b.fail,
-      decisive: b.decisive,
-      passRate: b.passRate,
-      wilson95: b.wilson95,
-      flaky: b.flaky,
-      flakyTasks
+    evidence
+  }
+}
+
+function evaluateRegressionGate(regression, baseSummary, treatSummary, gate) {
+  if (regression.pairedTasks === 0) {
+    return {
+      id: 'regression_gate',
+      type: 'regression_gate',
+      required: gate.required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: 'No paired tasks available to evaluate regression gate (pairedTasks=0).'
+      },
+      evidence: regression
     }
+  }
+  if (gate.require_complete_pairs === true && (treatSummary.binary.error > 0 || baseSummary.binary.error > 0)) {
+    return {
+      id: 'regression_gate',
+      type: 'regression_gate',
+      required: gate.required,
+      verdict: {
+        status: 'error',
+        score: null,
+        explain: `Incomplete pairs due to evaluation error(s) (baseline errors=${baseSummary.binary.error}, treatment errors=${treatSummary.binary.error}).`
+      },
+      evidence: regression
+    }
+  }
+  const failReasons = []
+  if (gate.max_count !== undefined && regression.regressedCount > gate.max_count) {
+    failReasons.push(`regressedCount ${regression.regressedCount} > max_count ${gate.max_count}`)
+  }
+  if (gate.max_non_pass_from_pass !== undefined && regression.nonPassFromPassCount > gate.max_non_pass_from_pass) {
+    failReasons.push(`nonPassFromPassCount ${regression.nonPassFromPassCount} > max_non_pass_from_pass ${gate.max_non_pass_from_pass}`)
+  }
+  if (gate.max_rate !== undefined && regression.regressionRate !== null && regression.regressionRate > gate.max_rate) {
+    failReasons.push(`regressionRate ${regression.regressionRate.toFixed(3)} > max_rate ${gate.max_rate}`)
+  }
+  if (gate.max_strict_rate !== undefined && regression.strictRegressionRate !== null && regression.strictRegressionRate > gate.max_strict_rate) {
+    failReasons.push(`strictRegressionRate ${regression.strictRegressionRate.toFixed(3)} > max_strict_rate ${gate.max_strict_rate}`)
+  }
+  if (gate.require_complete_pairs === true && (regression.unpairedBaselineTasks > 0 || regression.unpairedTreatmentTasks > 0)) {
+    failReasons.push(`unpaired tasks present (baseline=${regression.unpairedBaselineTasks}, treatment=${regression.unpairedTreatmentTasks})`)
+  }
+  if (failReasons.length > 0) {
+    return {
+      id: 'regression_gate',
+      type: 'regression_gate',
+      required: gate.required,
+      verdict: {
+        status: 'fail',
+        score: regression.strictRegressionRate ?? regression.regressionRate,
+        explain: `Regression gate failed: ${failReasons.join('; ')}.`
+      },
+      evidence: regression
+    }
+  }
+
+  const incReasons = []
+  if (gate.require_complete_pairs === true && regression.excludedTasks > 0) {
+    incReasons.push(`${regression.excludedTasks} excluded inconclusive task pair(s)`)
+  }
+  if (gate.max_rate !== undefined && regression.regressionRate === null) {
+    incReasons.push('regressionRate is N/A (baselinePassCount=0)')
+  }
+  if (gate.max_strict_rate !== undefined && regression.strictRegressionRate === null) {
+    incReasons.push('strictRegressionRate is N/A (strictBaselinePassCount=0)')
+  }
+  if (incReasons.length > 0) {
+    return {
+      id: 'regression_gate',
+      type: 'regression_gate',
+      required: gate.required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: `Regression gate inconclusive: ${incReasons.join('; ')}.`
+      },
+      evidence: regression
+    }
+  }
+
+  return {
+    id: 'regression_gate',
+    type: 'regression_gate',
+    required: gate.required,
+    verdict: {
+      status: 'pass',
+      score: regression.strictRegressionRate ?? regression.regressionRate,
+      explain: `Regression gate passed (regressed=${regression.regressedCount}/${regression.baselinePassCount}, strict=${regression.nonPassFromPassCount}/${regression.strictBaselinePassCount}).`
+    },
+    evidence: regression
   }
 }
 
@@ -570,7 +782,7 @@ export function aggregateResults(input, loadedConfig = null) {
   const baseByTask = new Map(baseSummary.perTask.map(t => [t.taskId, t]))
   const baseRunsByTask = groupTaskRuns.get(baselineGroup)
 
-  const hasAnyGates = Boolean(config.mcnemar || config.noise_gates?.length || config.reliability_gates?.length)
+  const hasAnyGates = Boolean(config.mcnemar || config.regression_gate || config.noise_gates?.length || config.reliability_gates?.length)
   const comparisons = treatmentGroups.map(name => {
     const treatSummary = groups[name]
     const treatRunsByTask = groupTaskRuns.get(name)
@@ -578,8 +790,12 @@ export function aggregateResults(input, loadedConfig = null) {
     let bothFail = 0
     let b = 0
     let c = 0
+    let passToInconclusiveCount = 0
     let excludedTasks = 0
     let pairedTasks = 0
+    const regressedTaskIds = []
+    const nonPassFromPassTaskIds = []
+    const fixedTaskIds = []
     const pairedBaseRuns = []
     const pairedTreatRuns = []
     for (const tEntry of treatSummary.perTask) {
@@ -592,19 +808,56 @@ export function aggregateResults(input, loadedConfig = null) {
       const to = tEntry.taskOutcome
       if (bo === 'inconclusive' || to === 'inconclusive') {
         excludedTasks++
+        if (bo === 'pass' && to === 'inconclusive') {
+          passToInconclusiveCount++
+          nonPassFromPassTaskIds.push(tEntry.taskId)
+        }
       } else if (bo === 'pass' && to === 'pass') {
         bothPass++
       } else if (bo === 'fail' && to === 'fail') {
         bothFail++
       } else if (bo === 'fail' && to === 'pass') {
         b++
+        fixedTaskIds.push(tEntry.taskId)
       } else {
         c++
+        regressedTaskIds.push(tEntry.taskId)
+        nonPassFromPassTaskIds.push(tEntry.taskId)
       }
     }
 
     const unpairedBaselineTasks = baseSummary.perTask.length - pairedTasks
     const unpairedTreatmentTasks = treatSummary.perTask.length - pairedTasks
+    const baselinePassCount = bothPass + c
+    const strictBaselinePassCount = bothPass + c + passToInconclusiveCount
+    const nonPassFromPassCount = c + passToInconclusiveCount
+    const regressionRate = baselinePassCount > 0 ? c / baselinePassCount : null
+    const strictRegressionRate = strictBaselinePassCount > 0 ? nonPassFromPassCount / strictBaselinePassCount : null
+    const completePairs =
+      pairedTasks > 0 &&
+      unpairedBaselineTasks === 0 &&
+      unpairedTreatmentTasks === 0 &&
+      excludedTasks === 0 &&
+      baseSummary.binary.error === 0 &&
+      treatSummary.binary.error === 0
+    const regression = {
+      pairedTasks,
+      excludedTasks,
+      unpairedBaselineTasks,
+      unpairedTreatmentTasks,
+      completePairs,
+      baselinePassCount,
+      strictBaselinePassCount,
+      regressedCount: c,
+      nonPassFromPassCount,
+      fixedCount: b,
+      regressionRate,
+      strictRegressionRate,
+      regressedTaskIds,
+      nonPassFromPassTaskIds,
+      fixedTaskIds
+    }
+
     const alpha = config.mcnemar?.alpha ?? 0.05
     const mcnemarStats = exactOneSidedMcNemar(b, c, { alpha })
     const mcnemar = { pairedTasks, excludedTasks, unpairedBaselineTasks, unpairedTreatmentTasks, bothPass, bothFail, ...mcnemarStats }
@@ -624,6 +877,10 @@ export function aggregateResults(input, loadedConfig = null) {
         verdict: { status: mcnemar.status, score: null, explain },
         evidence: mcnemar
       })
+    }
+
+    if (config.regression_gate) {
+      gates.push(evaluateRegressionGate(regression, baseSummary, treatSummary, config.regression_gate))
     }
 
     for (const ng of config.noise_gates ?? []) {
@@ -649,6 +906,16 @@ export function aggregateResults(input, loadedConfig = null) {
     let verdict
     if (gates.length > 0) {
       verdict = aggregateVerdict(gates)
+      const errorsExplicitlyAllowed = (config.reliability_gates ?? []).some(
+        rg => rg.required && rg.max_errors !== undefined && treatSummary.binary.error <= rg.max_errors
+      )
+      if (treatSummary.binary.error > 0 && verdict.status !== 'error' && !errorsExplicitlyAllowed) {
+        verdict = {
+          status: 'error',
+          score: null,
+          explain: `${name}: ${treatSummary.binary.error}/${treatSummary.binary.total} evaluation run(s) errored.`
+        }
+      }
     } else {
       const tb = treatSummary.binary
       const status = tb.error > 0 ? 'error' : tb.passAll ? 'pass' : tb.fail > 0 ? 'fail' : 'inconclusive'
@@ -660,7 +927,7 @@ export function aggregateResults(input, loadedConfig = null) {
       }
     }
 
-    return { name, verdict, mcnemar, gates }
+    return { name, verdict, mcnemar, regression, gates }
   })
 
   let verdict
@@ -680,6 +947,19 @@ export function aggregateResults(input, loadedConfig = null) {
         evidence: { pairedTasks: 0, groupCount: 1 }
       })
     }
+    if (config.regression_gate) {
+      aaGates.push({
+        id: 'regression_gate',
+        type: 'regression_gate',
+        required: config.regression_gate.required,
+        verdict: {
+          status: 'inconclusive',
+          score: null,
+          explain: `Cannot evaluate regression gate with only 1 group ("${baselineGroup}"); provide at least 2 distinct groups.`
+        },
+        evidence: { pairedTasks: 0, groupCount: 1 }
+      })
+    }
     for (const ng of config.noise_gates ?? []) {
       aaGates.push({
         id: ng.id,
@@ -695,6 +975,16 @@ export function aggregateResults(input, loadedConfig = null) {
     }
     if (aaGates.length > 0) {
       verdict = aggregateVerdict(aaGates)
+      const errorsExplicitlyAllowed = (config.reliability_gates ?? []).some(
+        rg => rg.required && rg.max_errors !== undefined && baseSummary.binary.error <= rg.max_errors
+      )
+      if (baseSummary.binary.error > 0 && verdict.status !== 'error' && !errorsExplicitlyAllowed) {
+        verdict = {
+          status: 'error',
+          score: null,
+          explain: `A/A group "${baselineGroup}": ${baseSummary.binary.error}/${baseSummary.binary.total} evaluation run(s) errored.`
+        }
+      }
     } else {
       const bb = baseSummary.binary
       const status = bb.error > 0 ? 'error' : bb.passAll ? 'pass' : bb.fail > 0 ? 'fail' : 'inconclusive'

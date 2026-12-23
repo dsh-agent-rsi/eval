@@ -1672,6 +1672,137 @@ test('evaluate, compare, and aggregate propagate project labels and guard agains
   assert.throws(() => validateAggregateConfig({ version: 1, allow_mixed_projects: 'yes' }), /expected boolean/)
 })
 
+test('aggregate computes paired regression metrics, enforces regression_gate and integrity rules, and never masks errors as pass', () => {
+  const mkPair = (taskId, bStatus, vStatus) => ({
+    action: 'compare',
+    task: taskId,
+    baseline: 'baseline',
+    arms: [
+      { name: 'baseline', verdict: { status: bStatus, score: bStatus === 'pass' ? 1 : 0 } },
+      { name: 'variant', verdict: { status: vStatus, score: vStatus === 'pass' ? 1 : 0 } }
+    ]
+  })
+
+  // 1. configHash stability when new keys are omitted
+  const baseCfg = loadAggregateConfig({ version: 1, task_pass_rule: 'all' })
+  assert.equal('regression_gate' in baseCfg.config, false)
+  assert.throws(() => validateAggregateConfig({ version: 1, regression_gate: {} }), /at least one rule/)
+  assert.throws(() => validateAggregateConfig({ version: 1, regression_gate: { max_rate: 1.5 } }), /between 0 and 1/)
+  assert.throws(() => validateAggregateConfig({ version: 1, regression_gate: { max_count: -1 } }), /non-negative integer/)
+  assert.throws(() => validateAggregateConfig({ version: 1, reliability_gates: [{ id: 'r', max_errors: -1 }] }), /non-negative integer/)
+
+  // 2. Counterexample 1: fix 1, break 1 (overall pass rate unchanged at 66.7%)
+  const ce1 = [
+    mkPair('t1', 'pass', 'pass'),
+    mkPair('t2', 'pass', 'fail'),
+    mkPair('t3', 'fail', 'pass')
+  ]
+  const aggCe1 = aggregateResults(ce1, loadAggregateConfig({
+    version: 1,
+    regression_gate: { max_rate: 0, max_count: 0, required: true }
+  }))
+  const reg1 = aggCe1.comparisons[0].regression
+  assert.equal(reg1.baselinePassCount, 2)
+  assert.equal(reg1.regressedCount, 1)
+  assert.equal(reg1.fixedCount, 1)
+  assert.equal(reg1.regressionRate, 0.5)
+  assert.equal(reg1.strictRegressionRate, 0.5)
+  assert.equal(reg1.completePairs, true)
+  assert.deepEqual(reg1.regressedTaskIds, ['t2'])
+  assert.deepEqual(reg1.fixedTaskIds, ['t3'])
+  assert.equal(aggCe1.comparisons[0].verdict.status, 'fail')
+  assert.equal(aggCe1.verdict.status, 'fail')
+
+  // 3. Counterexample 2: 1 pass + 1 error — reliability gate on decisive passRate MUST NOT mask error as pass!
+  const ce2 = [
+    mkPair('t1', 'pass', 'pass'),
+    mkPair('t2', 'pass', 'error')
+  ]
+  const aggCe2 = aggregateResults(ce2, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'rel', min_pass_rate: 1, required: true }]
+  }))
+  const reg2 = aggCe2.comparisons[0].regression
+  assert.equal(reg2.baselinePassCount, 1)
+  assert.equal(reg2.strictBaselinePassCount, 2)
+  assert.equal(reg2.regressedCount, 0)
+  assert.equal(reg2.nonPassFromPassCount, 1)
+  assert.equal(reg2.regressionRate, 0)
+  assert.equal(reg2.strictRegressionRate, 0.5)
+  assert.equal(reg2.completePairs, false)
+  assert.deepEqual(reg2.nonPassFromPassTaskIds, ['t2'])
+  assert.equal(aggCe2.groups.variant.binary.passRate, 1)
+  assert.equal(aggCe2.groups.variant.binary.strictPassRate, 0.5)
+  assert.equal(aggCe2.comparisons[0].verdict.status, 'error')
+  assert.equal(aggCe2.verdict.status, 'error')
+
+  // Explicit max_errors: 1 allows the error when no other gate fails
+  const aggCe2Allowed = aggregateResults(ce2, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'rel', min_pass_rate: 1, max_errors: 1, required: true }]
+  }))
+  assert.equal(aggCe2Allowed.comparisons[0].verdict.status, 'pass')
+
+  // require_complete_pairs: true errors on error runs and fails on unpaired tasks
+  const aggCe2Complete = aggregateResults(ce2, loadAggregateConfig({
+    version: 1,
+    regression_gate: { require_complete_pairs: true, required: true }
+  }))
+  assert.equal(aggCe2Complete.comparisons[0].verdict.status, 'error')
+
+  const unpaired = [
+    mkPair('t1', 'pass', 'pass'),
+    { action: 'compare', task: 't2', baseline: 'baseline', arms: [{ name: 'baseline', verdict: { status: 'pass', score: 1 } }] }
+  ]
+  const aggUnpaired = aggregateResults(unpaired, loadAggregateConfig({
+    version: 1,
+    regression_gate: { require_complete_pairs: true, required: true }
+  }))
+  assert.equal(aggUnpaired.comparisons[0].regression.unpairedBaselineTasks, 1)
+  assert.equal(aggUnpaired.comparisons[0].verdict.status, 'fail')
+
+  // 4. Counterexample 3: both fail -> null rates, max_rate gate yields inconclusive (never silent pass)
+  const ce3 = [mkPair('t1', 'fail', 'fail'), mkPair('t2', 'fail', 'fail')]
+  const aggCe3 = aggregateResults(ce3, loadAggregateConfig({
+    version: 1,
+    regression_gate: { max_rate: 0, required: true }
+  }))
+  assert.equal(aggCe3.comparisons[0].regression.regressionRate, null)
+  assert.equal(aggCe3.comparisons[0].regression.strictRegressionRate, null)
+  assert.equal(aggCe3.comparisons[0].verdict.status, 'inconclusive')
+
+  // 5. min_strict_pass_rate & max_inconclusive_rate catch inconclusive runs even when decisive < min_repeats
+  const incTasks = [
+    mkPair('t1', 'pass', 'pass'),
+    mkPair('t2', 'pass', 'inconclusive')
+  ]
+  const aggInc = aggregateResults(incTasks, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'strict', min_pass_rate: 1, min_strict_pass_rate: 0.8, max_inconclusive_rate: 0, min_repeats: 2, required: true }]
+  }))
+  assert.equal(aggInc.comparisons[0].verdict.status, 'fail')
+
+  // 6. Single-group A/A with required regression_gate yields inconclusive; A/A error cannot be masked as pass
+  const aaReg = aggregateResults({
+    runs: [{ task: 't1', group: 'baseline', verdict: { status: 'pass', score: 1 } }]
+  }, loadAggregateConfig({
+    version: 1,
+    regression_gate: { max_rate: 0, required: true }
+  }))
+  assert.equal(aaReg.verdict.status, 'inconclusive')
+
+  const aaErr = aggregateResults({
+    runs: [
+      { task: 't1', group: 'baseline', verdict: { status: 'pass', score: 1 } },
+      { task: 't2', group: 'baseline', verdict: { status: 'error', score: null } }
+    ]
+  }, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'rel', min_pass_rate: 1, required: true }]
+  }))
+  assert.equal(aaErr.verdict.status, 'error')
+})
+
 
 
 
