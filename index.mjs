@@ -1,5 +1,12 @@
-export { loadSpec, validateSpec, EVALUATOR_TYPES, EXTERNAL_SCOPES } from './spec.mjs'
+export { loadSpec, validateSpec, EVALUATOR_TYPES, EXTERNAL_SCOPES, COMMAND_SANDBOX_MODES } from './spec.mjs'
 export { matchGlob, resolveWorkspaceDiff } from './diff.mjs'
+export {
+  COST_COVERAGES,
+  USAGE_TOKEN_FIELDS,
+  validatePricingTable,
+  computeUsageCostUsd,
+  extractJudgeResources
+} from './cost.mjs'
 export {
   EVALUATOR_STATUSES,
   VERDICT_STATUSES,

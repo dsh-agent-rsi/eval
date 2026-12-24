@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { computeUsageCostUsd, extractJudgeResources, validatePricingTable } from './cost.mjs'
 import { aggregateVerdict, validateOptionalProject } from './evaluators.mjs'
 import { evaluateNoiseGate, exactOneSidedMcNemar, summarizeBinary, summarizeNumeric } from './stats.mjs'
 
@@ -9,7 +10,11 @@ export const TASK_PASS_RULES = Object.freeze(['all', 'majority', 'any'])
 export const NOISE_ESTIMATORS = Object.freeze(['mad', 'sd', 'se'])
 export const NOISE_DIRECTIONS = Object.freeze(['higher', 'lower'])
 
-const TOP_KEYS = new Set(['version', 'baseline', 'task_pass_rule', 'mcnemar', 'regression_gate', 'noise_gates', 'reliability_gates', 'allow_mixed_projects'])
+const TOP_KEYS = new Set([
+  'version', 'baseline', 'task_pass_rule', 'mcnemar', 'regression_gate',
+  'noise_gates', 'reliability_gates', 'allow_mixed_projects',
+  'merge_task_batches', 'pricing', 'untracked_sources'
+])
 const MCNEMAR_KEYS = new Set(['alpha', 'required'])
 const REGRESSION_GATE_KEYS = new Set(['max_rate', 'max_strict_rate', 'max_count', 'max_non_pass_from_pass', 'require_complete_pairs', 'required'])
 const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'required'])
@@ -200,6 +205,27 @@ export function validateAggregateConfig(raw) {
     allowMixedProjects = raw.allow_mixed_projects
   }
 
+  let mergeTaskBatches
+  if (raw.merge_task_batches !== undefined) {
+    if (typeof raw.merge_task_batches !== 'boolean') {
+      throw new Error('Invalid config.merge_task_batches: expected boolean')
+    }
+    mergeTaskBatches = raw.merge_task_batches
+  }
+
+  let pricing
+  if (raw.pricing !== undefined) {
+    pricing = validatePricingTable(raw.pricing, 'config.pricing')
+  }
+
+  let untrackedSources
+  if (raw.untracked_sources !== undefined) {
+    if (!Array.isArray(raw.untracked_sources) || !raw.untracked_sources.every(s => typeof s === 'string' && s.trim() && !s.includes('\0'))) {
+      throw new Error('Invalid config.untracked_sources: expected array of non-empty strings')
+    }
+    untrackedSources = [...new Set(raw.untracked_sources.map(s => s.trim()))]
+  }
+
   return {
     version: 1,
     ...(baseline !== null && { baseline }),
@@ -208,7 +234,10 @@ export function validateAggregateConfig(raw) {
     ...(regressionGate && { regression_gate: regressionGate }),
     ...(noiseGates.length > 0 && { noise_gates: noiseGates }),
     ...(reliabilityGates.length > 0 && { reliability_gates: reliabilityGates }),
-    ...(allowMixedProjects !== undefined && { allow_mixed_projects: allowMixedProjects })
+    ...(allowMixedProjects !== undefined && { allow_mixed_projects: allowMixedProjects }),
+    ...(mergeTaskBatches !== undefined && { merge_task_batches: mergeTaskBatches }),
+    ...(pricing !== undefined && { pricing }),
+    ...(untrackedSources !== undefined && { untracked_sources: untrackedSources })
   }
 }
 
@@ -590,7 +619,7 @@ function resolveAggregateProjects(tasks, allowMixedProjects) {
   }
 }
 
-function normalizeInputTasks(input) {
+function normalizeInputTasks(input, { mergeTaskBatches = false } = {}) {
   let explicitBaseline = null
   let taskEntries
 
@@ -654,7 +683,7 @@ function normalizeInputTasks(input) {
   if (taskEntries.length === 0) throw new Error('Aggregate input must contain at least one task result')
 
   const seenTaskIds = new Set()
-  const tasks = taskEntries.map((entry, idx) => {
+  const rawNormalized = taskEntries.map((entry, idx) => {
     if (!isPlainObject(entry) || !Array.isArray(entry.arms) || entry.arms.length === 0)
       throw new Error(`Invalid task entry at index ${idx}: expected object with non-empty arms array`)
     const project = validateOptionalProject(entry.project, `tasks[${idx}].project`)
@@ -665,7 +694,9 @@ function normalizeInputTasks(input) {
       throw new Error(`Multi-task aggregate requires explicit non-empty "taskId" or "task" on every task entry (missing at index ${idx})`)
     }
     const taskId = rawTaskId ?? 'default'
-    if (seenTaskIds.has(taskId)) throw new Error(`Duplicate taskId "${taskId}" in aggregate input`)
+    if (!mergeTaskBatches && seenTaskIds.has(taskId)) {
+      throw new Error(`Duplicate taskId "${taskId}" in aggregate input`)
+    }
     seenTaskIds.add(taskId)
     let baselineHint = null
     if (entry.baseline) {
@@ -673,10 +704,95 @@ function normalizeInputTasks(input) {
       baselineHint = bArm?.group ?? entry.baseline
     }
     const comparisons = Array.isArray(entry.comparisons) ? entry.comparisons : []
-    return { taskId, baselineHint, arms: entry.arms, comparisons, project, hasMixedWithinTask: false }
+    return { taskId, baselineHint, arms: entry.arms, comparisons, project, hasMixedWithinTask: false, batchIndex: idx }
   })
 
+  if (!mergeTaskBatches) {
+    return { explicitBaseline, tasks: rawNormalized }
+  }
+
+  const mergedByTaskId = new Map()
+  for (const batch of rawNormalized) {
+    let acc = mergedByTaskId.get(batch.taskId)
+    if (!acc) {
+      acc = {
+        taskId: batch.taskId,
+        baselineHint: batch.baselineHint,
+        arms: [],
+        comparisons: [],
+        projectsNonNull: new Set(),
+        untaggedCount: 0,
+        seenArmNames: new Set()
+      }
+      mergedByTaskId.set(batch.taskId, acc)
+    } else if (batch.baselineHint !== null) {
+      if (acc.baselineHint === null) {
+        acc.baselineHint = batch.baselineHint
+      } else if (acc.baselineHint !== batch.baselineHint) {
+        throw new Error(`Conflicting baseline groups across merged batches for task "${batch.taskId}": "${acc.baselineHint}" vs "${batch.baselineHint}"`)
+      }
+    }
+    if (batch.project !== null) acc.projectsNonNull.add(batch.project)
+    else acc.untaggedCount += 1
+    if (acc.projectsNonNull.size > 1) {
+      throw new Error(`Conflicting project labels within task "${batch.taskId}": ${[...acc.projectsNonNull].sort().join(', ')}`)
+    }
+
+    const batchCompByName = new Map()
+    for (const c of batch.comparisons) {
+      if (isPlainObject(c) && typeof c.name === 'string' && c.name) {
+        batchCompByName.set(c.name, c)
+      }
+    }
+
+    for (const arm of batch.arms) {
+      const origName = typeof arm?.name === 'string' && arm.name ? arm.name : ''
+      const explicitGroup = typeof arm?.group === 'string' && arm.group ? arm.group : origName
+      let effectiveName = origName
+      if (origName && acc.seenArmNames.has(effectiveName)) {
+        let suffix = batch.batchIndex
+        while (acc.seenArmNames.has(`${origName}#b${suffix}`)) suffix++
+        effectiveName = `${origName}#b${suffix}`
+      }
+      if (effectiveName) acc.seenArmNames.add(effectiveName)
+      acc.arms.push({
+        ...arm,
+        name: effectiveName,
+        ...(effectiveName !== origName && { originalName: origName }),
+        ...(explicitGroup && { group: explicitGroup })
+      })
+      const localComp = batchCompByName.get(origName)
+      if (localComp) {
+        acc.comparisons.push({ ...localComp, name: effectiveName })
+      }
+    }
+  }
+
+  const tasks = [...mergedByTaskId.values()].map(acc => ({
+    taskId: acc.taskId,
+    baselineHint: acc.baselineHint,
+    arms: acc.arms,
+    comparisons: acc.comparisons,
+    project: acc.projectsNonNull.size === 1 ? [...acc.projectsNonNull][0] : null,
+    hasMixedWithinTask: acc.projectsNonNull.size === 1 && acc.untaggedCount > 0
+  }))
+
   return { explicitBaseline, tasks }
+}
+
+function collectFailedEvaluatorIds(run) {
+  const failed = new Set()
+  for (const ev of run?.evaluators ?? []) {
+    if (ev?.id && (ev.verdict?.status === 'fail' || ev.verdict?.status === 'error')) {
+      failed.add(ev.id)
+    }
+  }
+  for (const pw of run?._pairwise ?? []) {
+    if (pw?.id && (pw.verdict?.status === 'fail' || pw.verdict?.status === 'error')) {
+      failed.add(pw.id)
+    }
+  }
+  return [...failed].sort()
 }
 
 function attachEffectiveVerdict(arm, comp, isBaseline) {
@@ -694,7 +810,7 @@ export function aggregateResults(input, loadedConfig = null) {
   const startedAll = Date.now()
   const config = loadedConfig?.config ?? validateAggregateConfig({ version: 1 })
   const taskPassRule = config.task_pass_rule
-  const { explicitBaseline, tasks } = normalizeInputTasks(input)
+  const { explicitBaseline, tasks } = normalizeInputTasks(input, { mergeTaskBatches: config.merge_task_batches === true })
   const projectFields = resolveAggregateProjects(tasks, config.allow_mixed_projects === true)
 
   const allGroupsSet = new Set()
@@ -749,11 +865,26 @@ export function aggregateResults(input, loadedConfig = null) {
       runsByTask.set(t.taskId, runs)
       allRuns.push(...runs)
       const binary = summarizeBinary(runs.map(r => r._effectiveStatus))
+      const taskFailedSet = new Set()
+      const runIndex = runs.map(r => {
+        const failedEvaluators = collectFailedEvaluatorIds(r)
+        for (const id of failedEvaluators) taskFailedSet.add(id)
+        return {
+          resultId: extractResultId(r),
+          name: r.originalName ?? r.name,
+          ...(r.repeat !== undefined && { repeat: r.repeat }),
+          status: r._effectiveStatus,
+          score: typeof r._effectiveScore === 'number' && Number.isFinite(r._effectiveScore) ? r._effectiveScore : null,
+          failedEvaluators
+        }
+      })
       perTask.push({
         taskId: t.taskId,
         repeatCount: runs.length,
         binary,
         taskOutcome: resolveTaskOutcome(binary, taskPassRule),
+        failedEvaluators: [...taskFailedSet].sort(),
+        runs: runIndex,
         scores: collectScoreSeries(runs),
         resources: collectResourceSeries(runs)
       })
@@ -1021,6 +1152,130 @@ export function aggregateResults(input, loadedConfig = null) {
     }
   }
 
+  const allSingleEvaluators = tasks.flatMap(t => t.arms.flatMap(a => a.evaluators ?? []))
+  const allPairwiseEvaluators = tasks.flatMap(t => (t.comparisons ?? []).flatMap(c => c.pairwise ?? []))
+  const judgeResources = extractJudgeResources(allSingleEvaluators, allPairwiseEvaluators)
+
+  let cost = null
+  if (config.pricing || config.untracked_sources !== undefined) {
+    const untrackedSources = [...(config.untracked_sources ?? [])]
+    const groupCosts = {}
+    let allGroupsComplete = true
+    let totalEstimated = 0
+
+    for (const group of allGroups) {
+      const runsMap = groupTaskRuns.get(group)
+      const flatRuns = runsMap ? [...runsMap.values()].flat() : []
+      let groupUsd = 0
+      let groupComplete = true
+      let anyKnown = false
+
+      for (const r of flatRuns) {
+        // Never fall back to root-only cost when multi-agent tree accounting is incomplete.
+        if (r.resources?.subagents?.accountingComplete === false) {
+          groupComplete = false
+          continue
+        }
+        const usage = r.resources?.tree?.usage ?? r.resources?.usage ?? null
+        const model = r.resultModel ?? r.provenance?.resultModel ?? null
+        if (!config.pricing) {
+          groupComplete = false
+          continue
+        }
+        const c = computeUsageCostUsd(usage, model, config.pricing)
+        if (!c.known || c.usd === null) {
+          groupComplete = false
+        } else {
+          anyKnown = true
+          groupUsd += c.usd
+          if (!c.complete) groupComplete = false
+        }
+      }
+
+      if (!groupComplete) allGroupsComplete = false
+      if (anyKnown) totalEstimated += groupUsd
+
+      groupCosts[group] = {
+        coverage: !config.pricing ? 'untracked' : (groupComplete && anyKnown ? 'estimated' : 'untracked'),
+        runs: flatRuns.length,
+        estimatedUsd: groupComplete && (anyKnown || flatRuns.length === 0) ? Number(groupUsd.toFixed(8)) : null,
+        observedFloorUsd: Number(groupUsd.toFixed(8)),
+        complete: groupComplete
+      }
+      if ((!groupComplete || (!anyKnown && flatRuns.length > 0)) && !untrackedSources.includes(`group:${group}`)) {
+        untrackedSources.push(`group:${group}`)
+      }
+    }
+
+    let judgeBucket = {
+      coverage: 'none',
+      judgeCalls: 0,
+      measuredUsd: 0,
+      estimatedUsd: 0,
+      observedFloorUsd: 0,
+      complete: true
+    }
+    if (judgeResources) {
+      if (judgeResources.measuredUsd !== null) {
+        totalEstimated += judgeResources.measuredUsd
+        judgeBucket = {
+          coverage: 'measured',
+          judgeCalls: judgeResources.judgeCalls,
+          measuredUsd: judgeResources.measuredUsd,
+          estimatedUsd: judgeResources.measuredUsd,
+          observedFloorUsd: judgeResources.measuredUsd,
+          complete: true
+        }
+      } else {
+        let jSum = 0
+        let jComplete = judgeResources.entries.length > 0
+        let jAnyKnown = false
+        for (const entry of judgeResources.entries) {
+          if (typeof entry.costUsd === 'number' && Number.isFinite(entry.costUsd)) {
+            jAnyKnown = true
+            jSum += entry.costUsd
+            continue
+          }
+          if (!config.pricing) {
+            jComplete = false
+            continue
+          }
+          const jc = computeUsageCostUsd(entry.usage, entry.model, config.pricing)
+          if (!jc.known || jc.usd === null) {
+            jComplete = false
+          } else {
+            jAnyKnown = true
+            jSum += jc.usd
+            if (!jc.complete) jComplete = false
+          }
+        }
+        if (!jComplete) allGroupsComplete = false
+        if (jAnyKnown) totalEstimated += jSum
+        if ((!jComplete || !jAnyKnown) && !untrackedSources.includes('evaluator_judge')) {
+          untrackedSources.push('evaluator_judge')
+        }
+        judgeBucket = {
+          coverage: jComplete && jAnyKnown ? 'estimated' : 'untracked',
+          judgeCalls: judgeResources.judgeCalls,
+          measuredUsd: null,
+          estimatedUsd: jComplete && jAnyKnown ? Number(jSum.toFixed(8)) : null,
+          observedFloorUsd: Number(jSum.toFixed(8)),
+          complete: jComplete
+        }
+      }
+    }
+
+    const accountingComplete = allGroupsComplete && untrackedSources.length === 0
+    cost = {
+      accountingComplete,
+      untrackedSources,
+      totalEstimatedUsd: accountingComplete ? Number(totalEstimated.toFixed(8)) : null,
+      observedFloorUsd: Number(totalEstimated.toFixed(8)),
+      groups: groupCosts,
+      judge: judgeBucket
+    }
+  }
+
   return {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
@@ -1032,6 +1287,8 @@ export function aggregateResults(input, loadedConfig = null) {
     verdict,
     groups,
     comparisons,
+    ...(judgeResources && { judgeResources }),
+    ...(cost && { cost }),
     provenance: {
       configHash: loadedConfig?.configHash ?? null,
       configPath: loadedConfig?.configPath ?? null,

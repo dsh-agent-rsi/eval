@@ -80,11 +80,13 @@ Runs a deterministic test or check command.
 - `cwd` (optional string): defaults to `result.cwd`; `"spec_dir"` resolves to the spec file's directory; other relative paths resolve against `spec_dir`
 - `isolate` (optional boolean, default `false`): copies `cwd` into a temporary directory before executing and deletes it afterward
 - `overlay` (optional array of `{ from, to }`): requires `isolate: true`. Copies `from` (resolved against `spec_dir`) into relative `to` inside the isolated directory (no absolute paths or `..` traversal)
+- `sandbox` (optional `"none" | "clean_env" | "bwrap"`, default `"none"` unless `DSH_EVAL_COMMAND_SANDBOX` is set): `"clean_env"` strips host secret/vault environment variables and points `HOME`/`TMPDIR` at a disposable scratch directory; `"bwrap"` (Linux only, requires `isolate: true`) executes inside a Bubblewrap mount/PID/IPC/network namespace with `--clearenv`, mounting only system read-only runtimes and `/work` (zero access to host `/home`, `spec_dir`, or vault files)
+- `allow_network` (optional boolean, default `false`): only valid when `sandbox: "bwrap"`; shares host network when `true`
 - `env` (optional object of string values)
 - `stdout_contains` (optional string)
 - `stdout_matches` (optional regex string)
 
-Timeouts and spawn errors produce `status: "error"`. `evidence` includes `stdoutTail` and `stderrTail` (up to the last 4096 UTF-8 bytes each).
+Timeouts, sandbox launch failures, and spawn errors produce `status: "error"`. `evidence` includes `stdoutTail` and `stderrTail` (up to the last 4096 UTF-8 bytes each).
 
 ### `external`
 
@@ -241,6 +243,14 @@ version: 1
 baseline: baseline
 task_pass_rule: all   # all | majority | any
 allow_mixed_projects: false   # optional boolean; default false fails closed on mixed or partially tagged projects
+merge_task_batches: false     # optional boolean; when true, coalesces multiple incremental compare batches for the same taskId while preserving batch-local pairwise admissionVerdicts and still rejecting duplicate resultId
+
+pricing:                      # optional per-1M USD pricing table for cost estimation
+  deepseek-flash:
+    input_miss: 0.30
+    input_hit: 0.006
+    output: 1.20
+untracked_sources: []         # optional string[] marking external unmonitored cost sources (forces cost.accountingComplete = false)
 
 mcnemar:
   alpha: 0.05

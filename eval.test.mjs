@@ -1803,7 +1803,327 @@ test('aggregate computes paired regression metrics, enforces regression_gate and
   assert.equal(aaErr.verdict.status, 'error')
 })
 
+test('merge_task_batches coalesces incremental same-task compare batches without colliding arm names or bypassing resultId dedup', () => {
+  const batch1 = {
+    action: 'compare',
+    task: 'task-alpha',
+    project: 'proj-a',
+    baseline: 'baseline-1',
+    arms: [
+      {
+        name: 'baseline-1',
+        group: 'baseline',
+        repeat: 1,
+        resultId: 'res-b1',
+        resultModel: 'deepseek-flash',
+        verdict: { status: 'pass', score: 1 },
+        evaluators: [{ id: 'sql-check', verdict: { status: 'pass', score: 1 } }],
+        resources: { steps: 2, usage: { inputTokens: 1000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 200, reasoningTokens: 100 } }
+      },
+      {
+        name: 'cand-1',
+        group: 'cand',
+        repeat: 1,
+        resultId: 'res-c1',
+        resultModel: 'deepseek-flash',
+        verdict: { status: 'pass', score: 1 },
+        evaluators: [{ id: 'sql-check', verdict: { status: 'pass', score: 1 } }],
+        resources: { steps: 2, usage: { inputTokens: 1000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 150, reasoningTokens: 50 } }
+      }
+    ],
+    comparisons: [
+      {
+        name: 'cand-1',
+        admissionVerdict: { status: 'fail', score: 0, explain: 'pairwise judge rejected batch 1' },
+        pairwise: [{
+          id: 'ab-judge',
+          verdict: { status: 'fail', score: 0 },
+          evidence: {
+            forward: { evidence: { judge: { model: 'deepseek-flash', usage: { inputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0 } } } },
+            reversed: { evidence: { judge: { model: 'deepseek-flash', usage: { inputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, reasoningTokens: 0 } } } }
+          }
+        }]
+      }
+    ]
+  }
 
+  // Batch 2 reuses arm names "baseline-1" and "cand-1" (as independent dsh-replay compare invocations do),
+  // with distinct resultIds and a PASSING pairwise admissionVerdict.
+  const batch2 = {
+    action: 'compare',
+    task: 'task-alpha',
+    project: 'proj-a',
+    baseline: 'baseline-1',
+    arms: [
+      {
+        name: 'baseline-1',
+        group: 'baseline',
+        repeat: 1,
+        resultId: 'res-b2',
+        resultModel: 'deepseek-flash',
+        verdict: { status: 'pass', score: 1 },
+        evaluators: [{ id: 'sql-check', verdict: { status: 'pass', score: 1 } }],
+        resources: { steps: 2, usage: { inputTokens: 1000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 200, reasoningTokens: 100 } }
+      },
+      {
+        name: 'cand-1',
+        group: 'cand',
+        repeat: 1,
+        resultId: 'res-c2',
+        resultModel: 'deepseek-flash',
+        verdict: { status: 'pass', score: 1 },
+        evaluators: [{ id: 'sql-check', verdict: { status: 'pass', score: 1 } }],
+        resources: { steps: 2, usage: { inputTokens: 1000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 150, reasoningTokens: 50 } }
+      }
+    ],
+    comparisons: [
+      {
+        name: 'cand-1',
+        admissionVerdict: { status: 'pass', score: 1, explain: 'pairwise judge admitted batch 2' },
+        pairwise: [{
+          id: 'ab-judge',
+          verdict: { status: 'pass', score: 1 },
+          evidence: { judge: { model: 'deepseek-flash', usage: { inputTokens: 400, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 40, reasoningTokens: 0 } } }
+        }]
+      }
+    ]
+  }
 
+  // Default merge_task_batches: false still rejects duplicate taskId
+  assert.throws(() => aggregateResults([batch1, batch2]), /Duplicate taskId "task-alpha"/)
 
+  // merge_task_batches: true merges both batches while keeping batch-1's FAIL and batch-2's PASS distinct!
+  const merged = aggregateResults([batch1, batch2], loadAggregateConfig({
+    version: 1,
+    merge_task_batches: true,
+    pricing: {
+      'deepseek-flash': { input_miss: 0.30, input_hit: 0.006, output: 1.20 }
+    }
+  }))
+  assert.equal(merged.taskCount, 1)
+  const candTask = merged.groups.cand.perTask[0]
+  assert.equal(candTask.repeatCount, 2)
+  assert.equal(candTask.binary.pass, 1)
+  assert.equal(candTask.binary.fail, 1)
+  assert.equal(candTask.binary.flaky, true)
+  assert.deepEqual(candTask.failedEvaluators, ['ab-judge'])
+  assert.deepEqual(candTask.runs.map(r => [r.resultId, r.status, r.failedEvaluators]), [
+    ['res-c1', 'fail', ['ab-judge']],
+    ['res-c2', 'pass', []]
+  ])
+
+  // Judge resources summed across swap-order (2 calls) + single pairwise (1 call) = 3 calls
+  assert.equal(merged.judgeResources.judgeCalls, 3)
+  assert.equal(merged.judgeResources.usage.inputTokens, 1400)
+  assert.equal(merged.judgeResources.usage.outputTokens, 140)
+  assert.equal(merged.cost.accountingComplete, true)
+  assert.ok(merged.cost.totalEstimatedUsd > 0)
+  assert.equal(merged.cost.judge.coverage, 'estimated')
+
+  // Duplicate resultId across merged batches still fails closed
+  assert.throws(
+    () => aggregateResults([batch1, { ...batch2, arms: [batch2.arms[0], { ...batch2.arms[1], resultId: 'res-c1' }] }],
+      loadAggregateConfig({ version: 1, merge_task_batches: true })),
+    /Duplicate resultId "res-c1"/
+  )
+
+  // Partial multi-agent tree (accountingComplete: false) or untracked_sources forces cost.accountingComplete=false and null totalEstimatedUsd
+  const incompleteBatch = {
+    ...batch2,
+    task: 'task-beta',
+    arms: [
+      { ...batch2.arms[0], resultId: 'res-b3' },
+      {
+        ...batch2.arms[1],
+        resultId: 'res-c3',
+        resources: {
+          ...batch2.arms[1].resources,
+          tree: { steps: null, usage: { inputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: null, reasoningTokens: null } },
+          subagents: { count: 1, accountingComplete: false }
+        }
+      }
+    ]
+  }
+  const incAgg = aggregateResults([batch1, incompleteBatch], loadAggregateConfig({
+    version: 1,
+    pricing: { 'deepseek-flash': { input_miss: 0.30, input_hit: 0.006, output: 1.20 } },
+    untracked_sources: ['external_research_agent']
+  }))
+  assert.equal(incAgg.cost.accountingComplete, false)
+  assert.equal(incAgg.cost.totalEstimatedUsd, null)
+  assert.ok(incAgg.cost.observedFloorUsd > 0)
+  assert.ok(incAgg.cost.untrackedSources.includes('external_research_agent'))
+  assert.ok(incAgg.cost.untrackedSources.includes('group:cand'))
+})
+
+test('command evaluator clean_env and bwrap sandboxes block host secret env and vault file exfiltration', t => {
+  withTempDir(dir => {
+    const vaultDir = join(dir, 'vault-spec')
+    const candWorktree = join(dir, 'candidate-wt')
+    mkdirSync(join(vaultDir, 'overlays'), { recursive: true })
+    mkdirSync(candWorktree, { recursive: true })
+
+    const secretAnswerFile = join(vaultDir, 'answers.json')
+    writeFileSync(secretAnswerFile, JSON.stringify({ secretAnswer: 424242 }), 'utf8')
+    writeFileSync(join(vaultDir, 'overlays', 'public-fixture.txt'), 'allowed-overlay-fixture', 'utf8')
+
+    // Candidate worktree contains an untrusted script attempting to read host env secrets and vault/answers.json
+    writeFileSync(join(candWorktree, 'probe.mjs'), [
+      "import { existsSync, readFileSync } from 'node:fs'",
+      'const report = {',
+      '  leakedEnv: process.env.DSH_TEST_VAULT_SECRET ?? null,',
+      '  canSeeVaultFile: existsSync(process.argv[2]),',
+      "  overlayContent: existsSync('fixture.txt') ? readFileSync('fixture.txt', 'utf8').trim() : null",
+      '}',
+      'console.log(JSON.stringify(report))'
+    ].join('\n'), 'utf8')
+
+    const prevSecret = process.env.DSH_TEST_VAULT_SECRET
+    process.env.DSH_TEST_VAULT_SECRET = 'TOP_SECRET_DO_NOT_LEAK_999'
+    try {
+      // 1. clean_env strips DSH_TEST_VAULT_SECRET while preserving explicit env
+      const cleanSpec = loadSpec({
+        version: 1,
+        task: 'sandbox-clean-env',
+        evaluators: [{
+          id: 'probe-clean',
+          type: 'command',
+          isolate: true,
+          sandbox: 'clean_env',
+          overlay: [{ from: 'overlays/public-fixture.txt', to: 'fixture.txt' }],
+          env: { EXPLICIT_FLAG: 'ok' },
+          command: [process.execPath, 'probe.mjs', secretAnswerFile],
+          required: true
+        }]
+      }, { baseDir: vaultDir })
+      cleanSpec.specDir = vaultDir
+
+      const cleanRes = evaluateRun({ id: 'run-clean', status: 'completed', cwd: candWorktree }, cleanSpec)
+      assert.equal(cleanRes.verdict.status, 'pass', cleanRes.verdict.explain)
+      const cleanOut = JSON.parse(cleanRes.evaluators[0].evidence.stdoutTail.trim())
+      assert.equal(cleanOut.leakedEnv, null)
+      assert.equal(cleanOut.overlayContent, 'allowed-overlay-fixture')
+
+      // 2. bwrap on Linux additionally unmounts host directories so vault/answers.json is physically invisible
+      if (process.platform === 'linux') {
+        const bwrapCheck = spawnSync('bwrap', ['--ro-bind', '/', '/', '/bin/true'], { encoding: 'utf8' })
+        if (bwrapCheck.status === 0) {
+          const bwrapSpec = loadSpec({
+            version: 1,
+            task: 'sandbox-bwrap',
+            evaluators: [{
+              id: 'probe-bwrap',
+              type: 'command',
+              isolate: true,
+              sandbox: 'bwrap',
+              overlay: [{ from: 'overlays/public-fixture.txt', to: 'fixture.txt' }],
+              command: [process.execPath, 'probe.mjs', secretAnswerFile],
+              required: true
+            }]
+          }, { baseDir: vaultDir })
+          bwrapSpec.specDir = vaultDir
+
+          const bwrapRes = evaluateRun({ id: 'run-bwrap', status: 'completed', cwd: candWorktree }, bwrapSpec)
+          assert.equal(bwrapRes.verdict.status, 'pass', JSON.stringify(bwrapRes.evaluators[0]))
+          const bwrapOut = JSON.parse(bwrapRes.evaluators[0].evidence.stdoutTail.trim())
+          assert.equal(bwrapOut.leakedEnv, null)
+          assert.equal(bwrapOut.canSeeVaultFile, false, 'Vault answers.json must be unmounted inside bwrap')
+          assert.equal(bwrapOut.overlayContent, 'allowed-overlay-fixture')
+        }
+      }
+
+      // 3. Schema guard: sandbox: "bwrap" without isolate: true fails validation
+      assert.throws(() => validateSpec({
+        version: 1,
+        evaluators: [{ id: 'bad', type: 'command', command: 'echo hi', sandbox: 'bwrap' }]
+      }), /requires isolate: true/)
+    } finally {
+      if (prevSecret === undefined) delete process.env.DSH_TEST_VAULT_SECRET
+      else process.env.DSH_TEST_VAULT_SECRET = prevSecret
+    }
+  })
+})
+
+test('v0.4 cost ledger preserves measured costUsd on mixed judge entries (measured + usage-only)', () => {
+  const mixedCompare = {
+    schemaVersion: 1,
+    producer: 'dsh-agent-rsi/eval',
+    action: 'compare',
+    taskId: 't-mixed-judge',
+    baseline: 'baseline',
+    repeats: 1,
+    arms: [
+      {
+        name: 'baseline-1',
+        group: 'baseline',
+        repeat: 1,
+        resultId: 'mj-b1',
+        resultStatus: 'completed',
+        resultModel: 'deepseek-chat',
+        verdict: { status: 'pass', score: 1, requiredPassed: 1, requiredTotal: 1, failedRequired: [] },
+        evaluators: [{
+          id: 'j1',
+          type: 'external',
+          mode: 'single',
+          required: true,
+          weight: 1,
+          verdict: { status: 'pass', score: 1, reason: 'ok' },
+          evidence: { judge: { costUsd: 0.012 } },
+          durationMs: 1
+        }],
+        resources: { steps: 1, usage: { inputTokens: 1000, outputTokens: 500 } }
+      },
+      {
+        name: 'cand-1',
+        group: 'cand',
+        repeat: 1,
+        resultId: 'mj-c1',
+        resultStatus: 'completed',
+        resultModel: 'deepseek-chat',
+        verdict: { status: 'pass', score: 1, requiredPassed: 1, requiredTotal: 1, failedRequired: [] },
+        evaluators: [{
+          id: 'j2',
+          type: 'external',
+          mode: 'single',
+          required: true,
+          weight: 1,
+          verdict: { status: 'pass', score: 1, reason: 'ok' },
+          evidence: { judge: { model: 'deepseek-chat', usage: { inputTokens: 2000, outputTokens: 1000 } } },
+          durationMs: 1
+        }],
+        resources: { steps: 1, usage: { inputTokens: 1000, outputTokens: 500 } }
+      }
+    ],
+    comparisons: [{
+      name: 'cand',
+      baseline: 'baseline',
+      repeat: 1,
+      admissionVerdict: { status: 'pass', score: 1, requiredPassed: 1, requiredTotal: 1, failedRequired: [] },
+      pairwise: []
+    }],
+    judgeResources: {
+      judgeCalls: 2,
+      usage: { inputTokens: 2000, outputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 },
+      measuredUsd: null,
+      accountingComplete: true,
+      entries: [
+        { evaluatorId: 'j1', judgeCalls: 1, model: null, costUsd: 0.012, usage: null, accountingComplete: true },
+        { evaluatorId: 'j2', judgeCalls: 1, model: 'deepseek-chat', costUsd: null, usage: { inputTokens: 2000, outputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 }, accountingComplete: true }
+      ]
+    }
+  }
+
+  const agg = aggregateResults(mixedCompare, loadAggregateConfig({
+    version: 1,
+    pricing: {
+      'deepseek-chat': { input_miss: 1.0, output: 2.0 }
+    }
+  }))
+  // j1 = $0.012 (measured), j2 = 2000*$1/1M + 1000*$2/1M = $0.004 -> judge = $0.016
+  assert.equal(agg.cost.judge.coverage, 'estimated')
+  assert.equal(agg.cost.judge.complete, true)
+  assert.equal(agg.cost.judge.estimatedUsd, 0.016)
+  assert.equal(agg.cost.judge.observedFloorUsd, 0.016)
+  assert.equal(agg.cost.accountingComplete, true)
+})
 

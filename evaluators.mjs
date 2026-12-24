@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { extractJudgeResources } from './cost.mjs'
 import { matchGlob, resolveWorkspaceDiff } from './diff.mjs'
 
 export const EVALUATOR_STATUSES = Object.freeze(['pass', 'fail', 'inconclusive', 'error', 'skipped'])
@@ -77,8 +78,103 @@ function formatAdvisoryNote(results) {
   return ` (${failed.length} ${label} did not pass: ${summarizeIds(failed)})`
 }
 
-function runSpawn(command, { cwd, env, timeout, input } = {}) {
-  const mergedEnv = env ? { ...process.env, ...env } : process.env
+const CLEAN_ENV_PASSTHROUGH_KEYS = [
+  'PATH', 'PATHEXT', 'SystemRoot', 'WINDIR', 'ComSpec', 'LANG', 'LC_ALL', 'TZ'
+]
+
+function buildCleanCommandEnv(explicitEnv = {}, scratchHome = null) {
+  const clean = {}
+  for (const key of CLEAN_ENV_PASSTHROUGH_KEYS) {
+    if (typeof process.env[key] === 'string') clean[key] = process.env[key]
+  }
+  if (scratchHome) {
+    clean.HOME = scratchHome
+    clean.USERPROFILE = scratchHome
+    clean.TMPDIR = scratchHome
+    clean.TEMP = scratchHome
+    clean.TMP = scratchHome
+  }
+  if (explicitEnv) Object.assign(clean, explicitEnv)
+  return clean
+}
+
+function collectNodeRuntimeRoBinds() {
+  const binds = new Set()
+  const home = resolve(homedir())
+  for (const candidate of [process.execPath, (() => { try { return (realpathSync.native ?? realpathSync)(process.execPath) } catch { return process.execPath } })()]) {
+    if (typeof candidate !== 'string' || !candidate) continue
+    const resolvedCandidate = resolve(candidate)
+    const root = dirname(dirname(resolvedCandidate))
+    if (!root || root === '/' || root.startsWith('/usr/') || root === '/usr' || root === '/bin') continue
+    if (root === home || dirname(root) === '/home' || root === '/root') {
+      const binDir = dirname(resolvedCandidate)
+      if (binDir !== home && binDir !== '/root' && existsSync(binDir)) binds.add(binDir)
+      continue
+    }
+    // Never bind broad /home, /root, /tmp, or /opt roots wholesale; only bind the specific Node runtime prefix.
+    if (root === '/home' || root === '/tmp' || root === '/opt' || root === '/var') continue
+    if (existsSync(root)) binds.add(root)
+  }
+  return [...binds]
+}
+
+function runBwrapSpawn(command, { isoReal, explicitEnv, timeout, allowNetwork = false }) {
+  if (process.platform !== 'linux') {
+    return {
+      error: new Error(`Command sandbox "bwrap" is only supported on Linux (current platform: ${process.platform})`),
+      status: null,
+      signal: null,
+      stdout: '',
+      stderr: ''
+    }
+  }
+  const nodeDir = dirname(resolve(process.execPath))
+  const defaultPath = `/usr/local/bin:/usr/bin:/bin:${nodeDir}`
+  const envMap = {
+    PATH: defaultPath,
+    HOME: '/tmp',
+    TMPDIR: '/tmp',
+    LANG: process.env.LANG || 'C.UTF-8',
+    ...(explicitEnv ?? {})
+  }
+
+  const args = ['--die-with-parent', '--unshare-all']
+  if (allowNetwork) args.push('--share-net')
+  args.push('--clearenv', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp')
+
+  const roCandidates = [
+    '/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32',
+    '/etc/alternatives', '/etc/ld.so.cache',
+    ...(allowNetwork ? ['/etc/resolv.conf', '/etc/ssl', '/etc/ca-certificates'] : []),
+    ...collectNodeRuntimeRoBinds()
+  ]
+  const mounted = new Set()
+  for (const p of roCandidates) {
+    if (!mounted.has(p) && existsSync(p)) {
+      mounted.add(p)
+      args.push('--ro-bind', p, p)
+    }
+  }
+  args.push('--bind', isoReal, '/work', '--chdir', '/work')
+  for (const [k, v] of Object.entries(envMap)) {
+    args.push('--setenv', k, String(v))
+  }
+  if (typeof command === 'string') {
+    args.push('--', '/bin/sh', '-c', command)
+  } else {
+    args.push('--', ...command)
+  }
+  return spawnSync('bwrap', args, {
+    cwd: isoReal,
+    timeout,
+    windowsHide: true,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024
+  })
+}
+
+function runSpawn(command, { cwd, env, fullEnv = null, timeout, input } = {}) {
+  const mergedEnv = fullEnv ?? (env ? { ...process.env, ...env } : process.env)
   const common = {
     cwd,
     env: mergedEnv,
@@ -351,8 +447,20 @@ export function runCommandEvaluator(specItem, result, { specDir = process.cwd() 
     }
   }
 
+  const envSandbox = process.env.DSH_EVAL_COMMAND_SANDBOX
+  const effectiveSandbox = specItem.sandbox
+    ?? (envSandbox === 'bwrap' ? (specItem.isolate ? 'bwrap' : 'clean_env') : (envSandbox === 'clean_env' ? 'clean_env' : 'none'))
+
+  if (effectiveSandbox === 'bwrap' && !specItem.isolate) {
+    return {
+      verdict: { status: 'error', score: null, explain: 'Command sandbox "bwrap" requires isolate: true.' },
+      evidence: { isolated: specItem.isolate, sandbox: effectiveSandbox }
+    }
+  }
+
   let execCwd = sourceCwd
   let isoDir = null
+  let scratchHome = null
   try {
     if (specItem.isolate) {
       isoDir = mkdtempSync(join(tmpdir(), 'dsh-eval-'))
@@ -369,17 +477,35 @@ export function runCommandEvaluator(specItem, result, { specDir = process.cwd() 
           if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
             throw new Error(`Overlay destination escapes isolated directory: ${entry.to}`)
           }
+          mkdirSync(dirname(toPath), { recursive: true })
           cpSync(fromPath, toPath, { recursive: true, force: true })
         }
       }
       execCwd = isoReal
     }
 
-    const res = runSpawn(specItem.command, {
-      cwd: execCwd,
-      env: specItem.env,
-      timeout: specItem.timeout_ms
-    })
+    let res
+    if (effectiveSandbox === 'bwrap') {
+      res = runBwrapSpawn(specItem.command, {
+        isoReal: execCwd,
+        explicitEnv: specItem.env,
+        timeout: specItem.timeout_ms,
+        allowNetwork: Boolean(specItem.allow_network)
+      })
+    } else if (effectiveSandbox === 'clean_env') {
+      scratchHome = mkdtempSync(join(tmpdir(), 'dsh-eval-home-'))
+      res = runSpawn(specItem.command, {
+        cwd: execCwd,
+        fullEnv: buildCleanCommandEnv(specItem.env, scratchHome),
+        timeout: specItem.timeout_ms
+      })
+    } else {
+      res = runSpawn(specItem.command, {
+        cwd: execCwd,
+        env: specItem.env,
+        timeout: specItem.timeout_ms
+      })
+    }
 
     const timedOut = Boolean(res.error?.code === 'ETIMEDOUT' || (res.signal && res.status === null))
     const stdoutTail = tailUtf8(res.stdout)
@@ -396,7 +522,27 @@ export function runCommandEvaluator(specItem, result, { specDir = process.cwd() 
           expectedExitCode: specItem.expected_exit_code,
           timedOut,
           isolated: specItem.isolate,
+          ...(effectiveSandbox !== 'none' && { sandbox: effectiveSandbox }),
           ...(res.signal && { signal: res.signal }),
+          stdoutTail,
+          stderrTail
+        }
+      }
+    }
+
+    if (effectiveSandbox === 'bwrap' && res.status !== 0 && /^\s*bwrap:/m.test(res.stderr ?? '')) {
+      return {
+        verdict: {
+          status: 'error',
+          score: null,
+          explain: `Bubblewrap sandbox failed to launch: ${(res.stderr ?? '').trim().split(/\r?\n/)[0]}`
+        },
+        evidence: {
+          exitCode: res.status,
+          expectedExitCode: specItem.expected_exit_code,
+          timedOut: false,
+          isolated: specItem.isolate,
+          sandbox: effectiveSandbox,
           stdoutTail,
           stderrTail
         }
@@ -429,6 +575,7 @@ export function runCommandEvaluator(specItem, result, { specDir = process.cwd() 
         expectedExitCode: specItem.expected_exit_code,
         timedOut: false,
         isolated: specItem.isolate,
+        ...(effectiveSandbox !== 'none' && { sandbox: effectiveSandbox }),
         stdoutTail,
         stderrTail
       }
@@ -436,10 +583,15 @@ export function runCommandEvaluator(specItem, result, { specDir = process.cwd() 
   } catch (err) {
     return {
       verdict: { status: 'error', score: null, explain: `Command setup failed: ${err.message}` },
-      evidence: { isolated: specItem.isolate, error: err.message }
+      evidence: {
+        isolated: specItem.isolate,
+        ...(effectiveSandbox !== 'none' && { sandbox: effectiveSandbox }),
+        error: err.message
+      }
     }
   } finally {
     if (isoDir) rmSync(isoDir, { recursive: true, force: true })
+    if (scratchHome) rmSync(scratchHome, { recursive: true, force: true })
   }
 }
 
@@ -628,6 +780,10 @@ export function evaluateRun(result, loadedSpec) {
 
   const project = validateOptionalProject(result?.project, 'result.project')
   const verdict = aggregateVerdict(evaluatorResults, { scoreFrom: spec.score_from ?? null })
+  const judgeResources = extractJudgeResources(evaluatorResults)
+  const rawModel = typeof result?.model?.model === 'string'
+    ? result.model.model
+    : (typeof result?.model === 'string' ? result.model : null)
   return {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
@@ -637,11 +793,13 @@ export function evaluateRun(result, loadedSpec) {
     verdict,
     evaluators: evaluatorResults,
     resources: extractResources(result),
+    ...(judgeResources && { judgeResources }),
     provenance: {
       specHash,
       specPath,
       resultId: result?.id ?? null,
       resultStatus: result?.status ?? null,
+      ...(rawModel && { resultModel: rawModel }),
       durationMs: Date.now() - startedAll
     }
   }

@@ -80,11 +80,13 @@ Glob 规则：`**` 匹配零或多级目录（如 `**/x`、`dir/**`），`*` 匹
 - `cwd`（可选字符串）：默认为 `result.cwd`；`"spec_dir"` 表示 spec 文件所在目录；其他相对路径相对于 `spec_dir` 解析
 - `isolate`（可选布尔值，默认 `false`）：先将 `cwd` 复制到临时目录再执行，结束后自动清理
 - `overlay`（可选 `{ from, to }[]`）：必须同时开启 `isolate: true`。将 `from`（相对于 `spec_dir`）覆盖复制到隔离目录中的相对路径 `to`（禁止绝对路径与 `..` 越界）
+- `sandbox`（可选 `"none" | "clean_env" | "bwrap"`，默认 `"none"`，也可由环境变量 `DSH_EVAL_COMMAND_SANDBOX` 指定默认值）：`"clean_env"` 剥离宿主机秘密与 Vault 环境变量并将 `HOME`/`TMPDIR` 指向一次性空白目录；`"bwrap"`（仅 Linux，须配合 `isolate: true`）在 Bubblewrap 挂载/网络/进程隔离命名空间内以 `--clearenv` 运行，仅只读挂载系统运行时并将隔离工作树挂载为 `/work`（物理隔绝宿主机 `/home`、`spec_dir` 与答案库）
+- `allow_network`（可选布尔值，默认 `false`）：仅在 `sandbox: "bwrap"` 时有效；设为 `true` 时保留网络访问
 - `env`（可选字符串键值对象）
 - `stdout_contains`（可选字符串）
 - `stdout_matches`（可选正则字符串）
 
-超时或启动失败返回 `status: "error"`。`evidence` 包含 `stdoutTail` 与 `stderrTail`（各最多保留末尾 4096 字节 UTF-8）。
+超时、沙箱启动失败或启动异常均返回 `status: "error"`。`evidence` 包含 `stdoutTail` 与 `stderrTail`（各最多保留末尾 4096 字节 UTF-8）。
 
 ### `external`
 
@@ -241,6 +243,14 @@ version: 1
 baseline: baseline
 task_pass_rule: all   # all | majority | any
 allow_mixed_projects: false   # 可选布尔值；默认 false，在混入多个或部分无标签项目时 fail-closed 拒绝聚合
+merge_task_batches: false     # 可选布尔值；设为 true 时允许归并同一 taskId 的多批增量 compare 结果（独立保留各批次 pairwise admissionVerdict，仍严格拦截重复 resultId）
+
+pricing:                      # 可选模型每百万 Token 单价表（USD），用于估算各组与外部 Judge 成本
+  deepseek-flash:
+    input_miss: 0.30
+    input_hit: 0.006
+    output: 1.20
+untracked_sources: []         # 可选 string[]，声明未纳管外部成本来源（存在时强制 cost.accountingComplete = false 且 totalEstimatedUsd = null）
 
 mcnemar:
   alpha: 0.05

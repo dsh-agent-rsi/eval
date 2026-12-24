@@ -16,6 +16,7 @@
     "evaluators.mjs",
     "compare.mjs",
     "stats.mjs",
+    "cost.mjs",
     "aggregate.mjs",
     "assets/",
     "CHANGELOG.md",

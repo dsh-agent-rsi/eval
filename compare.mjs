@@ -1,3 +1,4 @@
+import { extractJudgeResources } from './cost.mjs'
 import { resolveWorkspaceDiff } from './diff.mjs'
 import { aggregateVerdict, evaluateRun, extractResources, getByPath, runExternalEvaluator, validateOptionalProject } from './evaluators.mjs'
 
@@ -446,6 +447,10 @@ export function compareArms(comparisonInput, loadedSpec) {
       : `0/${comparisons.length} treatment arm(s) passed admission gates (baseline "${baseRec.name}" was ${baseRec.evaluation.verdict.status}).`
   }
 
+  const allSingleEvaluators = armRecords.flatMap(r => r.evaluation.evaluators)
+  const allPairwise = comparisons.flatMap(c => c.pairwise ?? [])
+  const judgeResources = extractJudgeResources(allSingleEvaluators, allPairwise)
+
   return {
     schemaVersion: 1,
     producer: 'dsh-agent-rsi/eval',
@@ -454,17 +459,24 @@ export function compareArms(comparisonInput, loadedSpec) {
     task: loadedSpec.spec.task ?? null,
     baseline: baseRec.name,
     verdict: { status: verdictStatus, score: null, explain },
-    arms: armRecords.map(r => ({
-      name: r.name,
-      ...(r.group && { group: r.group }),
-      ...(r.repeat !== undefined && { repeat: r.repeat }),
-      verdict: r.evaluation.verdict,
-      evaluators: r.evaluation.evaluators,
-      resources: extractResources(r.result),
-      resultStatus: r.result?.status ?? null,
-      resultId: r.result?.id ?? null
-    })),
+    arms: armRecords.map(r => {
+      const rawModel = typeof r.result?.model?.model === 'string'
+        ? r.result.model.model
+        : (typeof r.result?.model === 'string' ? r.result.model : null)
+      return {
+        name: r.name,
+        ...(r.group && { group: r.group }),
+        ...(r.repeat !== undefined && { repeat: r.repeat }),
+        verdict: r.evaluation.verdict,
+        evaluators: r.evaluation.evaluators,
+        resources: extractResources(r.result),
+        ...(rawModel && { resultModel: rawModel }),
+        resultStatus: r.result?.status ?? null,
+        resultId: r.result?.id ?? null
+      }
+    }),
     comparisons,
+    ...(judgeResources && { judgeResources }),
     provenance: {
       specHash: loadedSpec.specHash,
       specPath: loadedSpec.specPath,

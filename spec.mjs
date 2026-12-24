@@ -5,6 +5,7 @@ import { parse as parseYaml } from 'yaml'
 
 export const EVALUATOR_TYPES = Object.freeze(['metric', 'diff', 'command', 'external'])
 export const EXTERNAL_SCOPES = Object.freeze(['single', 'pairwise'])
+export const COMMAND_SANDBOX_MODES = Object.freeze(['none', 'clean_env', 'bwrap'])
 
 const TOP_KEYS = new Set(['version', 'task', 'description', 'score_from', 'evaluators'])
 const COMMON_KEYS = new Set(['id', 'type', 'required', 'description', 'run_if_status'])
@@ -16,7 +17,7 @@ const DIFF_KEYS = new Set([
 ])
 const COMMAND_KEYS = new Set([
   ...COMMON_KEYS, 'command', 'expected_exit_code', 'timeout_ms', 'cwd', 'isolate', 'overlay', 'env',
-  'stdout_contains', 'stdout_matches'
+  'stdout_contains', 'stdout_matches', 'sandbox', 'allow_network'
 ])
 const EXTERNAL_KEYS = new Set([
   ...COMMON_KEYS, 'command', 'timeout_ms', 'scope', 'swap_order', 'min_score', 'expose_fields', 'expose_evaluator_explain', 'config', 'env'
@@ -227,12 +228,30 @@ function validateEvaluator(raw, index) {
         throw new Error(`Invalid ${label}.overlay: overlay requires isolate: true`)
       overlay = validateOverlay(raw.overlay, `${label}.overlay`)
     }
+    let sandbox
+    if (raw.sandbox !== undefined) {
+      if (!COMMAND_SANDBOX_MODES.includes(raw.sandbox))
+        throw new Error(`Invalid ${label}.sandbox: expected one of ${COMMAND_SANDBOX_MODES.join(', ')}`)
+      if (raw.sandbox === 'bwrap' && !isolate)
+        throw new Error(`Invalid ${label}.sandbox: sandbox "bwrap" requires isolate: true`)
+      sandbox = raw.sandbox
+    }
+    let allowNetwork
+    if (raw.allow_network !== undefined) {
+      if (typeof raw.allow_network !== 'boolean')
+        throw new Error(`Invalid ${label}.allow_network: expected boolean`)
+      if (sandbox !== 'bwrap')
+        throw new Error(`Invalid ${label}.allow_network: only valid when sandbox is "bwrap"`)
+      allowNetwork = raw.allow_network
+    }
     const out = {
       ...base,
       command,
       expected_exit_code: expectedExitCode,
       timeout_ms: timeoutMs,
       isolate,
+      ...(sandbox !== undefined && { sandbox }),
+      ...(allowNetwork !== undefined && { allow_network: allowNetwork }),
       ...(raw.cwd !== undefined && { cwd: assertNonEmptyString(raw.cwd, `${label}.cwd`) }),
       ...(overlay !== undefined && { overlay }),
       ...(raw.env !== undefined && { env: assertEnv(raw.env, `${label}.env`) })
