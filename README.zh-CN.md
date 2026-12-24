@@ -115,10 +115,11 @@ dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer con
 
 完整协议见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)（英文版：[PROTOCOL.md](PROTOCOL.md)）。
 
-> **多代理、项目隔离与评测完整性护栏（`v0.2.0`–`v0.3.0`）**：
+> **多代理、项目隔离、完整性护栏与 v0.4.0 实验原语（`v0.2.0`–`v0.4.0`）**：
 > - `evaluate`、`compare` 与 `aggregate` 支持透传可选的 `resources.tree.*` 与 `resources.subagents.*` 摘要、输出 `resourceDeltas.tree` / `resourceDeltas.subagentCount`，并支持针对树级与子代理指标配置 `noise_gates`（缺失或 `null` 指标严格保持 `inconclusive`）。
 > - **`project` 标签透传与隔离（`v0.2.1+`）**：在 `evaluate`、`compare`、`aggregate` 中透传 `project`，默认 `allow_mixed_projects: false` 拒绝跨项目或部分缺标混用。
 > - **配对退化门禁与完整性护栏（`v0.3.0+`）**：`aggregate` 输出配对 `regression` 统计（`regressedCount`、`regressedTaskIds`、`rate`、`strictRegressionRate`），支持 `regression_gate`（`max_rate`、`max_strict_rate`、`max_count`、`max_strict_count`）以及 `reliability` 完整性阈值（`min_strict_pass_rate`、`max_errors`、`max_inconclusive_rate`），并无条件拦截 `binary.error > 0`，防止评测报错伪装成通过。
+> - **多批次归并、成本账本与命令沙箱（`v0.4.0+`）**：`aggregate` 支持 `merge_task_batches: true` 并保持 `resultId` 唯一；`groups[group].perTask[]` 暴露 `failedEvaluators` 与 `runs[]`；`cost.mjs` 汇总 `judgeResources` 与四桶三态成本（`pricing`、`untracked_sources`、`observedFloorUsd`，不完整时保持 `null`）；`command` 评测器支持 `sandbox: "none" | "clean_env" | "bwrap"`、`allow_network` 与 `DSH_EVAL_COMMAND_SANDBOX`。
 
 ## 本地测试
 

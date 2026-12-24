@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- Multi-batch run coalescing in `aggregate` (`merge_task_batches: true`), disambiguating per-batch arms across repeated evaluations while preserving strict `resultId` uniqueness.
+- Per-task evidence index on `groups[group].perTask[]`, exposing `failedEvaluators` and per-run `runs[]` records (`resultId`, `repeat`, `status`, `score`, `failedEvaluators`).
+- Four-bucket, three-state cost accounting and `judgeResources` aggregation (`cost.mjs`), supporting `pricing`, `untracked_sources`, `observedFloorUsd`, and honest `null` totals when usage or pricing is incomplete.
+- `command` evaluator execution isolation (`sandbox: "none" | "clean_env" | "bwrap"`, `allow_network`, and controller `DSH_EVAL_COMMAND_SANDBOX` override).
+
+### Changed
+- Aligned `README.md` and `README.zh-CN.md` positioning with AI-first RSI infrastructure.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

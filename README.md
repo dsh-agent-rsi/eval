@@ -115,10 +115,11 @@ Both top-level results and individual evaluators return the same `verdict` objec
 
 See the full [JSON v1 & spec contract](PROTOCOL.md) (or [中文协议](PROTOCOL.zh-CN.md)).
 
-> **Multi-agent, project scoping & integrity guards (`v0.2.0`–`v0.3.0`)**:
+> **Multi-agent, project scoping, integrity guards & v0.4.0 lab primitives (`v0.2.0`–`v0.4.0`)**:
 > - `evaluate`, `compare`, and `aggregate` pass through optional `resources.tree.*` and `resources.subagents.*` summaries, emit `resourceDeltas.tree` / `resourceDeltas.subagentCount`, and support `noise_gates` over tree and subagent metrics while keeping `null` values strictly `inconclusive`.
 > - **`project` scoping (`v0.2.1+`)**: propagates `project` labels across `evaluate`, `compare`, and `aggregate`, and fails closed on mixed or partially tagged projects unless `allow_mixed_projects: true` is configured.
 > - **Paired regression & integrity guards (`v0.3.0+`)**: `aggregate` reports paired `regression` (`regressedCount`, `regressedTaskIds`, `rate`, `strictRegressionRate`), supports `regression_gate` (`max_rate`, `max_strict_rate`, `max_count`, `max_strict_count`), adds `reliability` integrity bounds (`min_strict_pass_rate`, `max_errors`, `max_inconclusive_rate`), and unconditionally flags `binary.error > 0` as `error` so operational failures cannot masquerade as passes.
+> - **Multi-batch coalescing, cost ledger & command sandboxing (`v0.4.0+`)**: `aggregate` supports `merge_task_batches: true` while keeping `resultId` unique; `groups[group].perTask[]` exposes `failedEvaluators` and per-run `runs[]`; `cost.mjs` aggregates `judgeResources` and 4-bucket three-state costs (`pricing`, `untracked_sources`, `observedFloorUsd`, honest `null` totals when incomplete); `command` evaluators support `sandbox: "none" | "clean_env" | "bwrap"`, `allow_network`, and `DSH_EVAL_COMMAND_SANDBOX`.
 
 ## Test from source
 
