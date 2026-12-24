@@ -120,6 +120,7 @@ dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer con
 > - **`project` 标签透传与隔离（`v0.2.1+`）**：在 `evaluate`、`compare`、`aggregate` 中透传 `project`，默认 `allow_mixed_projects: false` 拒绝跨项目或部分缺标混用。
 > - **配对退化门禁与完整性护栏（`v0.3.0+`）**：`aggregate` 输出配对 `regression` 统计（`regressedCount`、`regressedTaskIds`、`rate`、`strictRegressionRate`），支持 `regression_gate`（`max_rate`、`max_strict_rate`、`max_count`、`max_strict_count`）以及 `reliability` 完整性阈值（`min_strict_pass_rate`、`max_errors`、`max_inconclusive_rate`），并无条件拦截 `binary.error > 0`，防止评测报错伪装成通过。
 > - **多批次归并、成本账本与命令沙箱（`v0.4.0+`）**：`aggregate` 支持 `merge_task_batches: true` 并保持 `resultId` 唯一；`groups[group].perTask[]` 暴露 `failedEvaluators` 与 `runs[]`；`cost.mjs` 汇总 `judgeResources` 与四桶三态成本（`pricing`、`untracked_sources`、`observedFloorUsd`，不完整时保持 `null`）；`command` 评测器支持 `sandbox: "none" | "clean_env" | "bwrap"`、`allow_network` 与 `DSH_EVAL_COMMAND_SANDBOX`。
+> - **面向自动化的错误退出码（`v0.4.1+`）**：在 `evaluate`、`compare` 或 `aggregate` 上传入 `--fail-on-error`（或 JSON `"failOnError": true`）时，若结果存在评测错误状态（含多组 `aggregate` 的 baseline 错误），将在完整输出标准 JSON 的同时返回退出码 `2`（默认及 `pass`/`fail`/`inconclusive` 仍为 `0`；CLI/schema 错误为 `1`）。
 
 ## 本地测试
 

@@ -10,21 +10,40 @@ import { loadSpec } from './spec.mjs'
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 
 const actions = {
-  evaluate: ['result', 'spec'],
-  compare: ['result', 'spec'],
-  aggregate: ['result', 'config'],
+  evaluate: ['result', 'spec', 'failOnError'],
+  compare: ['result', 'spec', 'failOnError'],
+  aggregate: ['result', 'config', 'failOnError'],
   validate: ['spec']
 }
 
+const BOOLEAN_OPTIONS = new Set(['failOnError'])
+
 const help = `dsh-eval (dsh-rsi-eval) ${pkg.version}
-  evaluate --result (<FILE> | -) --spec <FILE>
-  compare --result (<FILE> | -) --spec <FILE>
-  aggregate --result (<FILE> | -) [--config <FILE>]
+  evaluate --result (<FILE> | -) --spec <FILE> [--fail-on-error]
+  compare --result (<FILE> | -) --spec <FILE> [--fail-on-error]
+  aggregate --result (<FILE> | -) [--config <FILE>] [--fail-on-error]
   validate --spec <FILE>
+  --fail-on-error Exit with code 2 when evaluation output contains error status (stdout JSON is still emitted).
   --json    Read one request from stdin. See PROTOCOL.md.
   --version Print version.
 Default evaluators (metric, diff, command) are deterministic and require no model SDK.
 Use external evaluators for trajectory, LLM-as-judge, or pairwise checks.`
+
+export function hasEvaluationError(output) {
+  if (!output || typeof output !== 'object') return false
+  if (output.verdict?.status === 'error') return true
+  if (Array.isArray(output.arms) && output.arms.some(a => a?.verdict?.status === 'error')) return true
+  if (Array.isArray(output.comparisons) && output.comparisons.some(c =>
+    c?.verdict?.status === 'error' || c?.admissionVerdict?.status === 'error'
+  )) return true
+  if (
+    output.baseline &&
+    (output.groups?.[output.baseline]?.binary?.error ?? 0) > 0 &&
+    Array.isArray(output.comparisons) &&
+    output.comparisons.length > 0
+  ) return true
+  return false
+}
 
 function samePath(a, b) {
   const norm = p => {
@@ -66,6 +85,10 @@ export function parseArgs(args) {
       throw new Error('Invalid option ' + token)
     const key = token.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())
     if (Object.hasOwn(input, key)) throw new Error('Duplicate option ' + token)
+    if (BOOLEAN_OPTIONS.has(key)) {
+      input[key] = true
+      continue
+    }
     if (!rest.length) throw new Error('Missing value for ' + token)
     input[key] = rest.shift()
   }
@@ -81,6 +104,9 @@ export function invoke(rawInput) {
   const allowed = new Set(actions[action])
   for (const key of Object.keys(rest)) {
     if (!allowed.has(key)) throw new Error(`Unknown field "${key}" for action "${action}"`)
+  }
+  if (rest.failOnError !== undefined && typeof rest.failOnError !== 'boolean') {
+    throw new Error('Field "failOnError" must be a boolean')
   }
 
   if (action === 'aggregate') {
@@ -131,8 +157,12 @@ if (isMain) {
     } else if (args[0] === '--version' || args[0] === '-v') {
       console.log(pkg.version)
     } else {
-      const output = invoke(parseArgs(args))
+      const req = parseArgs(args)
+      const output = invoke(req)
       console.log(JSON.stringify(output))
+      if (req.failOnError === true && hasEvaluationError(output)) {
+        process.exitCode = 2
+      }
     }
   } catch (error) {
     console.log(JSON.stringify({ schemaVersion: 1, producer: 'dsh-agent-rsi/eval', error: { message: error.message } }))

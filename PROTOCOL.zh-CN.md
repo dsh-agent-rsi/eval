@@ -2,7 +2,7 @@
 
 [English](PROTOCOL.md) · [README](README.zh-CN.md)
 
-向 `dsh-eval --json`（或 `dsh-rsi-eval --json`）的标准输入传入一个 UTF-8 JSON 对象。CLI 在标准输出返回一个 JSON 对象。输入非法或执行失败时，进程以非零状态码（`1`）退出，并向标准输出写入 `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}`。
+向 `dsh-eval --json`（或 `dsh-rsi-eval --json`）的标准输入传入一个 UTF-8 JSON 对象。CLI 在标准输出返回一个 JSON 对象。输入非法或执行失败时，进程以状态码 `1` 退出，并向标准输出写入 `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}`。当向 `evaluate`、`compare` 或 `aggregate` 传入 `--fail-on-error`（或 JSON `"failOnError": true`）且结果包含评测错误状态时，CLI 仍会完整输出标准 JSON 并以状态码 `2` 退出（`pass`、`fail`、`inconclusive` 仍返回 `0`）。
 
 ```bash
 printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"}\n' | dsh-eval --json
@@ -10,21 +10,22 @@ printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"
 
 ## CLI 动作
 
-| action | 必填字段 | 说明 |
-| --- | --- | --- |
-| `validate` | `spec` | 仅校验评测配置（YAML 或 JSON），不执行任何评测器 |
-| `evaluate` | `result`, `spec` | 用所有单臂（single）评测器评测一条 replay `run` 结果 |
-| `compare` | `result`, `spec` | 评测 replay `compare` 中的每个分支，计算差值、帕累托关系及 pairwise 评测 |
-| `aggregate` | `result`（`config` 可选） | 跨重复采样与跨任务的离线统计聚合：Wilson 95% 置信区间、离散度（`sd`、缩放 `MAD`、`IQR`）、精确单侧 McNemar 检验及 noise / 可靠性门控 |
+| action | 必填字段 | 可选字段 | 说明 |
+| --- | --- | --- | --- |
+| `validate` | `spec` | — | 仅校验评测配置（YAML 或 JSON），不执行任何评测器 |
+| `evaluate` | `result`, `spec` | `failOnError` | 用所有单臂（single）评测器评测一条 replay `run` 结果 |
+| `compare` | `result`, `spec` | `failOnError` | 评测 replay `compare` 中的每个分支，计算差值、帕累托关系及 pairwise 评测 |
+| `aggregate` | `result` | `config`, `failOnError` | 跨重复采样与跨任务的离线统计聚合：Wilson 95% 置信区间、离散度（`sd`、缩放 `MAD`、`IQR`）、精确单侧 McNemar 检验及 noise / 可靠性门控 |
 
 - CLI 参数：
   - `dsh-eval validate --spec <FILE>`
-  - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval compare --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>]`
-  - `dsh-eval --json`（从 stdin 读取 JSON 请求；`result`、`spec` 与 `config` 既可以是文件路径，也可以是内联对象）
+  - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE> [--fail-on-error]`
+  - `dsh-eval compare --result (<FILE> | -) --spec <FILE> [--fail-on-error]`
+  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>] [--fail-on-error]`
+  - `dsh-eval --json`（从 stdin 读取 JSON 请求；`result`、`spec` 与 `config` 既可以是文件路径，也可以是内联对象；`evaluate`/`compare`/`aggregate` 支持布尔值 `failOnError`）
   - `dsh-eval --version` / `-v`
   - `dsh-eval --help` / `-h`
+- `--fail-on-error` / `failOnError: true`：当 `verdict.status === "error"`、任一 arm/comparison 含 `status: "error"` 或多组 `aggregate` 的 baseline 含 `binary.error > 0` 时返回退出码 `2`（标准输出仍完整返回 JSON）。
 - `--result -` 表示从 stdin 读取结果 JSON（`aggregate` 同时支持 JSON 对象与 `compare` 结果数组）。
 
 ## 评测配置 Schema（v1）

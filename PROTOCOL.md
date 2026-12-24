@@ -2,7 +2,7 @@
 
 [简体中文](PROTOCOL.zh-CN.md) · [README](README.md)
 
-Pass one UTF-8 JSON object to `dsh-eval --json` (or `dsh-rsi-eval --json`) on stdin. The Node CLI writes one JSON object on stdout. On invalid input or invocation failure, the CLI exits nonzero (`1`) and writes `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}` to stdout.
+Pass one UTF-8 JSON object to `dsh-eval --json` (or `dsh-rsi-eval --json`) on stdin. The Node CLI writes one JSON object on stdout. On invalid input or invocation failure, the CLI exits `1` and writes `{"schemaVersion":1,"producer":"dsh-agent-rsi/eval","error":{"message":"..."}}` to stdout. When `--fail-on-error` (or JSON `"failOnError": true`) is passed to `evaluate`, `compare`, or `aggregate` and the output contains an evaluation error status, the CLI still writes the full JSON result to stdout and exits `2` (`0` otherwise, including `pass`, `fail`, and `inconclusive`).
 
 ```bash
 printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"}\n' | dsh-eval --json
@@ -10,21 +10,22 @@ printf '{"action":"evaluate","result":"replay-run.json","spec":"evaluation.yaml"
 
 ## CLI Actions
 
-| action | Required fields | Notes |
-| --- | --- | --- |
-| `validate` | `spec` | Validates an evaluation spec (YAML or JSON) without executing evaluators |
-| `evaluate` | `result`, `spec` | Evaluates one replay `run` result against all single-scope evaluators |
-| `compare` | `result`, `spec` | Evaluates every arm in a replay `compare` result, computes deltas/Pareto, and runs pairwise evaluators |
-| `aggregate` | `result` (`config` optional) | Offline statistical aggregation across repeats and tasks: Wilson 95% CI, dispersion (`sd`, scaled `MAD`, `IQR`), exact one-sided McNemar, and noise/reliability gates |
+| action | Required fields | Optional fields | Notes |
+| --- | --- | --- | --- |
+| `validate` | `spec` | — | Validates an evaluation spec (YAML or JSON) without executing evaluators |
+| `evaluate` | `result`, `spec` | `failOnError` | Evaluates one replay `run` result against all single-scope evaluators |
+| `compare` | `result`, `spec` | `failOnError` | Evaluates every arm in a replay `compare` result, computes deltas/Pareto, and runs pairwise evaluators |
+| `aggregate` | `result` | `config`, `failOnError` | Offline statistical aggregation across repeats and tasks: Wilson 95% CI, dispersion (`sd`, scaled `MAD`, `IQR`), exact one-sided McNemar, and noise/reliability gates |
 
 - CLI flags:
   - `dsh-eval validate --spec <FILE>`
-  - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval compare --result (<FILE> | -) --spec <FILE>`
-  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>]`
-  - `dsh-eval --json` (reads one JSON request from stdin; `result`, `spec`, and `config` may be file paths or inline objects)
+  - `dsh-eval evaluate --result (<FILE> | -) --spec <FILE> [--fail-on-error]`
+  - `dsh-eval compare --result (<FILE> | -) --spec <FILE> [--fail-on-error]`
+  - `dsh-eval aggregate --result (<FILE> | -) [--config <FILE>] [--fail-on-error]`
+  - `dsh-eval --json` (reads one JSON request from stdin; `result`, `spec`, and `config` may be file paths or inline objects; accepts boolean `failOnError` on `evaluate`/`compare`/`aggregate`)
   - `dsh-eval --version` / `-v`
   - `dsh-eval --help` / `-h`
+- `--fail-on-error` / `failOnError: true`: exits with code `2` when `verdict.status === "error"`, any arm/comparison has `status: "error"`, or a multi-group `aggregate` baseline has `binary.error > 0` (full JSON stdout is always emitted).
 - `--result -` reads the result JSON from stdin (`aggregate` accepts either an object or a JSON array of `compare` results).
 
 ## Spec Schema (v1)

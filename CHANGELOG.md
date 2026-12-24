@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
+### Added
+- Opt-in `--fail-on-error` CLI flag (and boolean JSON `failOnError` field) for `evaluate`, `compare`, and `aggregate`, plus exported `hasEvaluationError(output)` helper in `cli.mjs`. When enabled and the output contains an evaluation error status (including multi-group `aggregate` baseline errors), the CLI still prints the full JSON payload to stdout and exits with code `2` (`0` by default and for `pass`/`fail`/`inconclusive`; `1` for CLI/schema errors).
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

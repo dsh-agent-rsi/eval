@@ -2127,3 +2127,151 @@ test('v0.4 cost ledger preserves measured costUsd on mixed judge entries (measur
   assert.equal(agg.cost.accountingComplete, true)
 })
 
+test('CLI --fail-on-error exits 2 on evaluation error while emitting full JSON', () => {
+  withTempDir(dir => {
+    const errJudge = join(dir, 'err-judge.mjs')
+    const failJudge = join(dir, 'fail-judge.mjs')
+    const passJudge = join(dir, 'pass-judge.mjs')
+    writeFileSync(errJudge, 'process.stdout.write(JSON.stringify({status:"error",score:null,explain:"missing reference DB"}))', 'utf8')
+    writeFileSync(failJudge, 'process.stdout.write(JSON.stringify({status:"fail",score:0,explain:"wrong answer"}))', 'utf8')
+    writeFileSync(passJudge, 'process.stdout.write(JSON.stringify({status:"pass",score:1,explain:"ok"}))', 'utf8')
+
+    const errSpec = join(dir, 'err.yaml')
+    const failSpec = join(dir, 'fail.yaml')
+    const passSpec = join(dir, 'pass.yaml')
+    writeFileSync(errSpec, `version: 1\nevaluators:\n  - id: j\n    type: external\n    required: true\n    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(errJudge)}]\n`, 'utf8')
+    writeFileSync(failSpec, `version: 1\nevaluators:\n  - id: j\n    type: external\n    required: true\n    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(failJudge)}]\n`, 'utf8')
+    writeFileSync(passSpec, `version: 1\nevaluators:\n  - id: j\n    type: external\n    required: true\n    command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(passJudge)}]\n`, 'utf8')
+
+    const runResult = join(dir, 'run.json')
+    writeFileSync(runResult, JSON.stringify({ id: 'r1', status: 'completed', cwd: dir }), 'utf8')
+
+    const compareResult = join(dir, 'compare.json')
+    writeFileSync(compareResult, JSON.stringify({
+      parent: 'p1',
+      task: 't1',
+      baseline: 'baseline',
+      arms: [
+        { id: 'arm-b', name: 'baseline', status: 'completed', cwd: dir, repeat: 1 },
+        { id: 'arm-t', name: 'cand', status: 'completed', cwd: dir, repeat: 1 }
+      ]
+    }), 'utf8')
+
+    // evaluate error: default exit 0, --fail-on-error exit 2
+    const evalDefault = spawnSync(process.execPath, [cliPath, 'evaluate', '--result', runResult, '--spec', errSpec], { encoding: 'utf8' })
+    assert.equal(evalDefault.status, 0, evalDefault.stderr)
+    assert.equal(JSON.parse(evalDefault.stdout).verdict.status, 'error')
+
+    const evalFailOnErr = spawnSync(process.execPath, [cliPath, 'evaluate', '--result', runResult, '--spec', errSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(evalFailOnErr.status, 2, evalFailOnErr.stderr)
+    assert.equal(JSON.parse(evalFailOnErr.stdout).verdict.status, 'error')
+
+    // evaluate pass & non-error fail remain exit 0 with --fail-on-error
+    const evalPass = spawnSync(process.execPath, [cliPath, 'evaluate', '--result', runResult, '--spec', passSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(evalPass.status, 0, evalPass.stderr)
+    assert.equal(JSON.parse(evalPass.stdout).verdict.status, 'pass')
+
+    const evalFail = spawnSync(process.execPath, [cliPath, 'evaluate', '--result', runResult, '--spec', failSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(evalFail.status, 0, evalFail.stderr)
+    assert.equal(JSON.parse(evalFail.stdout).verdict.status, 'fail')
+
+    // compare error: default exit 0, --fail-on-error exit 2
+    const cmpDefault = spawnSync(process.execPath, [cliPath, 'compare', '--result', compareResult, '--spec', errSpec], { encoding: 'utf8' })
+    assert.equal(cmpDefault.status, 0, cmpDefault.stderr)
+    const cmpErrJson = JSON.parse(cmpDefault.stdout)
+    assert.equal(cmpErrJson.verdict.status, 'error')
+
+    const cmpFailOnErr = spawnSync(process.execPath, [cliPath, 'compare', '--result', compareResult, '--spec', errSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(cmpFailOnErr.status, 2, cmpFailOnErr.stderr)
+    assert.equal(JSON.parse(cmpFailOnErr.stdout).verdict.status, 'error')
+
+    const cmpPass = spawnSync(process.execPath, [cliPath, 'compare', '--result', compareResult, '--spec', passSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(cmpPass.status, 0, cmpPass.stderr)
+    const cmpFail = spawnSync(process.execPath, [cliPath, 'compare', '--result', compareResult, '--spec', failSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(cmpFail.status, 0, cmpFail.stderr)
+
+    // aggregate error: default exit 0, --fail-on-error exit 2
+    const cmpErrFile = join(dir, 'cmp-err.json')
+    writeFileSync(cmpErrFile, cmpDefault.stdout, 'utf8')
+    const aggDefault = spawnSync(process.execPath, [cliPath, 'aggregate', '--result', cmpErrFile], { encoding: 'utf8' })
+    assert.equal(aggDefault.status, 0, aggDefault.stderr)
+    assert.equal(JSON.parse(aggDefault.stdout).verdict.status, 'error')
+
+    const aggFailOnErr = spawnSync(process.execPath, [cliPath, 'aggregate', '--result', cmpErrFile, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(aggFailOnErr.status, 2, aggFailOnErr.stderr)
+    assert.equal(JSON.parse(aggFailOnErr.stdout).verdict.status, 'error')
+
+    const cmpPassFile = join(dir, 'cmp-pass.json')
+    writeFileSync(cmpPassFile, cmpPass.stdout, 'utf8')
+    const aggPass = spawnSync(process.execPath, [cliPath, 'aggregate', '--result', cmpPassFile, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(aggPass.status, 0, aggPass.stderr)
+
+    // --json stdin mode: failOnError boolean handling & validate rejection
+    const jsonErr = spawnSync(process.execPath, [cliPath, '--json'], {
+      input: JSON.stringify({ action: 'evaluate', result: runResult, spec: errSpec, failOnError: true }),
+      encoding: 'utf8'
+    })
+    assert.equal(jsonErr.status, 2, jsonErr.stderr)
+    assert.equal(JSON.parse(jsonErr.stdout).verdict.status, 'error')
+
+    const jsonPass = spawnSync(process.execPath, [cliPath, '--json'], {
+      input: JSON.stringify({ action: 'evaluate', result: runResult, spec: passSpec, failOnError: true }),
+      encoding: 'utf8'
+    })
+    assert.equal(jsonPass.status, 0, jsonPass.stderr)
+
+    const jsonBadType = spawnSync(process.execPath, [cliPath, '--json'], {
+      input: JSON.stringify({ action: 'evaluate', result: runResult, spec: passSpec, failOnError: 'yes' }),
+      encoding: 'utf8'
+    })
+    assert.equal(jsonBadType.status, 1)
+    assert.match(JSON.parse(jsonBadType.stdout).error.message, /boolean/)
+
+    const jsonValidate = spawnSync(process.execPath, [cliPath, '--json'], {
+      input: JSON.stringify({ action: 'validate', spec: passSpec, failOnError: true }),
+      encoding: 'utf8'
+    })
+    assert.equal(jsonValidate.status, 1)
+    assert.match(JSON.parse(jsonValidate.stdout).error.message, /Unknown field/)
+
+    // inconclusive remains exit 0 with --fail-on-error
+    const incSpec = join(dir, 'inc.yaml')
+    writeFileSync(incSpec, 'version: 1\nevaluators:\n  - id: m\n    type: metric\n    field: missing.metric\n    min: 1\n    required: true\n', 'utf8')
+    const incRes = spawnSync(process.execPath, [cliPath, 'evaluate', '--result', runResult, '--spec', incSpec, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(incRes.status, 0, incRes.stderr)
+    assert.equal(JSON.parse(incRes.stdout).verdict.status, 'inconclusive')
+
+    // --json failOnError: false keeps exit 0 even on error verdict
+    const jsonFalse = spawnSync(process.execPath, [cliPath, '--json'], {
+      input: JSON.stringify({ action: 'evaluate', result: runResult, spec: errSpec, failOnError: false }),
+      encoding: 'utf8'
+    })
+    assert.equal(jsonFalse.status, 0, jsonFalse.stderr)
+    assert.equal(JSON.parse(jsonFalse.stdout).verdict.status, 'error')
+
+    // Multi-group aggregate with baseline-only error and passing treatment exits 2 with --fail-on-error
+    const baseErrAggFile = join(dir, 'base-err-compare.json')
+    writeFileSync(baseErrAggFile, JSON.stringify({
+      schemaVersion: 1,
+      producer: 'dsh-agent-rsi/eval',
+      action: 'compare',
+      task: 't-base-err',
+      baseline: 'baseline',
+      verdict: { status: 'error', score: null, explain: 'baseline errored' },
+      arms: [
+        { name: 'baseline', group: 'baseline', repeat: 1, resultId: 'b1', verdict: { status: 'error', score: null } },
+        { name: 'cand', group: 'cand', repeat: 1, resultId: 'c1', verdict: { status: 'pass', score: 1 } }
+      ],
+      comparisons: [
+        { name: 'cand', baseline: 'baseline', repeat: 1, verdict: { status: 'pass', score: 1 }, admissionVerdict: { status: 'pass', score: 1 } }
+      ]
+    }), 'utf8')
+    const aggBaseDefault = spawnSync(process.execPath, [cliPath, 'aggregate', '--result', baseErrAggFile], { encoding: 'utf8' })
+    assert.equal(aggBaseDefault.status, 0, aggBaseDefault.stderr)
+    const aggBaseFailOnErr = spawnSync(process.execPath, [cliPath, 'aggregate', '--result', baseErrAggFile, '--fail-on-error'], { encoding: 'utf8' })
+    assert.equal(aggBaseFailOnErr.status, 2, aggBaseFailOnErr.stderr)
+    const aggBaseJson = JSON.parse(aggBaseFailOnErr.stdout)
+    assert.equal(aggBaseJson.groups.baseline.binary.error, 1)
+    assert.equal(aggBaseJson.verdict.status, 'pass')
+  })
+})
