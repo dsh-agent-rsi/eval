@@ -23,11 +23,14 @@ export {
 } from './evaluators.mjs'
 export { compareArms } from './compare.mjs'
 export {
+  NOISE_MODES,
+  NOISE_WEIGHTINGS,
   wilsonInterval,
   summarizeBinary,
   summarizeNumeric,
   exactOneSidedMcNemar,
-  evaluateNoiseGate
+  evaluateNoiseGate,
+  evaluatePairedTaskNoiseGate
 } from './stats.mjs'
 export {
   TASK_PASS_RULES,

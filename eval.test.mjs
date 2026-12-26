@@ -2441,4 +2441,195 @@ test('Batch 3: reliability_gates support run, task_rule, and task_mean units wit
   assert.equal(cmpAgg.comparisons[0].gates[0].verdict.status, 'pass')
 })
 
+test('Increment C (C1-C5): paired_task_delta noise gates, weighting, exclusions, zero-dispersion, and legacy configHash stability', () => {
+  // Helper to build tasks from [baseVal, treatVal, repeats] tuples
+  const makePairTasks = (spec, { statusOverride } = {}) => spec.map(([bVal, tVal, reps], idx) => {
+    const taskId = `t-${idx + 1}`
+    const arms = []
+    for (let r = 1; r <= reps; r++) {
+      const bStatus = statusOverride?.(idx, 'base', r) ?? 'pass'
+      const tStatus = statusOverride?.(idx, 'treat', r) ?? 'pass'
+      arms.push({
+        name: `base-${r}`, group: 'base', repeat: r, resultId: `${taskId}-b-${r}`,
+        verdict: { status: bStatus, score: bStatus === 'pass' ? 1 : 0 }, evaluators: [],
+        resources: bVal === null ? {} : { steps: bVal }
+      })
+      arms.push({
+        name: `treat-${r}`, group: 'treat', repeat: r, resultId: `${taskId}-t-${r}`,
+        verdict: { status: tStatus, score: tStatus === 'pass' ? 1 : 0 }, evaluators: [],
+        resources: tVal === null ? {} : { steps: tVal }
+      })
+    }
+    return { taskId, arms }
+  })
+
+  // C1 & C2: identical per-task deltas (+5 steps saved) across wide vs narrow baselines
+  const c1Tasks = makePairTasks([[10, 5, 1], [50, 45, 1], [90, 85, 1]])
+  const c2Tasks = makePairTasks([[49, 44, 1], [50, 45, 1], [51, 46, 1]])
+
+  const cfgLegacy = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, required: true }]
+  })
+  const cfgLegacyExplicit = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, required: true, mode: 'pooled_legacy' }]
+  })
+  assert.notEqual(cfgLegacy.configHash, cfgLegacyExplicit.configHash)
+  assert.equal('mode' in cfgLegacy.config.noise_gates[0], false)
+
+  // Legacy pooled C1 fails (threshold ~118.608) while C2 passes (threshold ~2.9652)
+  const c1Legacy = aggregateResults({ tasks: c1Tasks }, cfgLegacy)
+  const c2Legacy = aggregateResults({ tasks: c2Tasks }, cfgLegacy)
+  assert.equal(c1Legacy.comparisons[0].gates[0].verdict.status, 'fail')
+  assert.equal(c1Legacy.comparisons[0].gates[0].evidence.mode, 'pooled_legacy')
+  assert.ok(Math.abs(c1Legacy.comparisons[0].gates[0].evidence.threshold - 118.608) < 0.01)
+  assert.equal(c2Legacy.comparisons[0].gates[0].verdict.status, 'pass')
+  assert.ok(Math.abs(c2Legacy.comparisons[0].gates[0].evidence.threshold - 2.9652) < 0.01)
+
+  // Paired C1 & C2 give identical center, noise=0, verdict=pass, and zeroDispersionWarning=true
+  const cfgPaired = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', estimator: 'mad', multiplier: 2, min_repeats: 3, mode: 'paired_task_delta', required: true }]
+  })
+  const c1Paired = aggregateResults({ tasks: c1Tasks }, cfgPaired)
+  const c2Paired = aggregateResults({ tasks: c2Tasks }, cfgPaired)
+  const g1 = c1Paired.comparisons[0].gates[0]
+  const g2 = c2Paired.comparisons[0].gates[0]
+  assert.equal(g1.verdict.status, 'pass')
+  assert.equal(g2.verdict.status, 'pass')
+  assert.equal(g1.evidence.improvement, 5)
+  assert.equal(g2.evidence.improvement, 5)
+  assert.equal(g1.evidence.noise, 0)
+  assert.equal(g2.evidence.noise, 0)
+  assert.equal(g1.evidence.zeroDispersionWarning, true)
+  assert.equal(g2.evidence.zeroDispersionWarning, true)
+  assert.equal(g1.evidence.pairingLevel, 'repeat_paired')
+  assert.match(g1.evidence.inferenceNote, /zero dispersion/i)
+
+  // C3: Simpson's / repeat imbalance [[10,5,1],[10,12,4],[10,10,1]]
+  const c3Tasks = makePairTasks([[10, 5, 1], [10, 12, 4], [10, 10, 1]])
+  const cfgTaskEqual = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', estimator: 'se', multiplier: 0.1, min_tasks: 3, mode: 'paired_task_delta', weighting: 'task_equal', required: true }]
+  })
+  const cfgRunWeighted = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', estimator: 'se', multiplier: 0.1, min_tasks: 3, mode: 'paired_task_delta', weighting: 'run_weighted', required: true }]
+  })
+  const c3Eq = aggregateResults({ tasks: c3Tasks }, cfgTaskEqual).comparisons[0].gates[0]
+  const c3Rw = aggregateResults({ tasks: c3Tasks }, cfgRunWeighted).comparisons[0].gates[0]
+  assert.equal(c3Eq.evidence.taskEqualImprovement, 1)
+  assert.equal(c3Eq.evidence.runWeightedImprovement, -0.5)
+  assert.equal(c3Eq.evidence.improvement, 1)
+  assert.equal(c3Rw.evidence.improvement, -0.5)
+  assert.equal(c3Eq.evidence.noise, c3Rw.evidence.noise)
+  assert.equal(c3Rw.verdict.status, 'fail')
+
+  // C4: exclusions (missing/non-finite/unpaired) & quality hard gate dominates cheaper resource delta
+  const c4Tasks = [
+    ...makePairTasks([[10, 5, 1], [20, 10, 1], [30, 15, 1]], {
+      statusOverride: (idx, side) => (idx === 0 && side === 'treat' ? 'fail' : 'pass')
+    }),
+    {
+      taskId: 't-missing-base',
+      arms: [
+        { name: 'base-1', group: 'base', repeat: 1, resultId: 'mb-b', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: {} },
+        { name: 'treat-1', group: 'treat', repeat: 1, resultId: 'mb-t', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 5 } }
+      ]
+    },
+    {
+      taskId: 't-missing-treat',
+      arms: [
+        { name: 'base-1', group: 'base', repeat: 1, resultId: 'mt-b', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 10 } },
+        { name: 'treat-1', group: 'treat', repeat: 1, resultId: 'mt-t', verdict: { status: 'error', score: null }, evaluators: [], resources: {} }
+      ]
+    },
+    {
+      taskId: 't-non-finite',
+      arms: [
+        { name: 'base-1', group: 'base', repeat: 1, resultId: 'nf-b', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: Number.NaN } },
+        { name: 'treat-1', group: 'treat', repeat: 1, resultId: 'nf-t', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 5 } }
+      ]
+    },
+    {
+      taskId: 't-unpaired',
+      arms: [
+        { name: 'treat-1', group: 'treat', repeat: 1, resultId: 'up-t', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 1 } }
+      ]
+    }
+  ]
+  const cfgC4 = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    regression_gate: { max_count: 0, required: true },
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', min_tasks: 3, mode: 'paired_task_delta', required: false }]
+  })
+  const c4Agg = aggregateResults({ tasks: c4Tasks }, cfgC4)
+  const c4Noise = c4Agg.comparisons[0].gates.find(g => g.id === 'steps-down')
+  assert.equal(c4Noise.evidence.excludedReasons.missing_baseline_metric, 1)
+  assert.equal(c4Noise.evidence.excludedReasons.missing_treatment_metric, 1)
+  assert.equal(c4Noise.evidence.excludedReasons.non_finite_metric, 1)
+  assert.equal(c4Noise.evidence.excludedReasons.unpaired_task, 1)
+  assert.equal(c4Noise.evidence.denominators.includedTasks, 3)
+  assert.equal(c4Noise.evidence.denominators.excludedTasks, 4)
+  // Quality regression + error still dominates even though noise gate passes
+  assert.equal(c4Agg.comparisons[0].gates.find(g => g.id === 'regression_gate').verdict.status, 'fail')
+  assert.equal(c4Agg.comparisons[0].verdict.status, 'error')
+
+  // C5: min_tasks -> inconclusive, 0 paired tasks -> inconclusive, validation rejects invalid enums
+  const cfgMinTasks4 = loadAggregateConfig({
+    version: 1,
+    baseline: 'base',
+    noise_gates: [{ id: 'steps-down', metric: 'resources.steps', direction: 'lower', min_tasks: 4, mode: 'paired_task_delta', required: true }]
+  })
+  const c5Small = aggregateResults({ tasks: c1Tasks }, cfgMinTasks4)
+  assert.equal(c5Small.comparisons[0].gates[0].verdict.status, 'inconclusive')
+  assert.match(c5Small.comparisons[0].gates[0].verdict.explain, /required=4/)
+
+  const c5Zero = aggregateResults({
+    tasks: [
+      { taskId: 'a', arms: [{ name: 'b1', group: 'base', repeat: 1, resultId: 'z1', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 10 } }] },
+      { taskId: 'b', arms: [{ name: 't1', group: 'treat', repeat: 1, resultId: 'z2', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 5 } }] }
+    ]
+  }, cfgPaired)
+  assert.equal(c5Zero.comparisons[0].gates[0].verdict.status, 'inconclusive')
+  assert.match(c5Zero.comparisons[0].gates[0].verdict.explain, /pairedTasks=0/)
+
+  // A/A single-group preserves mode/weighting metadata
+  const aaAgg = aggregateResults({ tasks: [{ taskId: 'a', arms: [{ name: 'b1', group: 'base', repeat: 1, resultId: 'aa1', verdict: { status: 'pass', score: 1 }, evaluators: [], resources: { steps: 10 } }] }] }, cfgRunWeighted)
+  assert.equal(aaAgg.verdict.status, 'inconclusive')
+
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', mode: 'bogus' }]
+  }), /Invalid noise_gates\[0\]\.mode/)
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', mode: 'paired_task_delta', weighting: 'bogus' }]
+  }), /Invalid noise_gates\[0\]\.weighting/)
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', mode: 'paired_task_delta', min_tasks: 0 }]
+  }), /Invalid noise_gates\[0\]\.min_tasks/)
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', mode: 'paired_task_delta', min_tasks: 1 }]
+  }), /Invalid noise_gates\[0\]\.min_tasks/)
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', weighting: 'run' }]
+  }), /requires mode "paired_task_delta"/)
+  assert.throws(() => loadAggregateConfig({
+    version: 1,
+    noise_gates: [{ id: 'n', metric: 'resources.steps', direction: 'lower', mode: 'pooled_legacy', min_tasks: 2 }]
+  }), /requires mode "paired_task_delta"/)
+})
+
+
 

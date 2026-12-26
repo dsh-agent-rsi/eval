@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { computeUsageCostUsd, extractJudgeResources, validatePricingTable } from './cost.mjs'
 import { aggregateVerdict, validateOptionalProject } from './evaluators.mjs'
-import { evaluateNoiseGate, exactOneSidedMcNemar, summarizeBinary, summarizeNumeric } from './stats.mjs'
+import { evaluateNoiseGate, evaluatePairedTaskNoiseGate, exactOneSidedMcNemar, NOISE_MODES, NOISE_WEIGHTINGS, summarizeBinary, summarizeNumeric } from './stats.mjs'
 
 export const TASK_PASS_RULES = Object.freeze(['all', 'majority', 'any'])
 export const NOISE_ESTIMATORS = Object.freeze(['mad', 'sd', 'se'])
@@ -18,7 +18,7 @@ const TOP_KEYS = new Set([
 ])
 const MCNEMAR_KEYS = new Set(['alpha', 'required'])
 const REGRESSION_GATE_KEYS = new Set(['max_rate', 'max_strict_rate', 'max_count', 'max_non_pass_from_pass', 'require_complete_pairs', 'required'])
-const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'required'])
+const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'mode', 'weighting', 'min_tasks', 'required'])
 const RELIABILITY_KEYS = new Set(['id', 'unit', 'min_tasks', 'min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_errors', 'max_inconclusive_rate', 'require_no_flaky', 'min_repeats', 'required'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
@@ -152,7 +152,32 @@ export function validateAggregateConfig(raw) {
       const required = entry.required ?? false
       if (typeof required !== 'boolean')
         throw new Error(`Invalid ${ctx}.required: expected boolean`)
-      return { id, metric, direction: entry.direction, multiplier, estimator, min_delta: minDelta, min_repeats: minRepeats, required }
+      const out = { id, metric, direction: entry.direction, multiplier, estimator, min_delta: minDelta, min_repeats: minRepeats, required }
+      const effectiveMode = entry.mode ?? 'pooled_legacy'
+      if (effectiveMode !== 'paired_task_delta') {
+        if (entry.weighting !== undefined) {
+          throw new Error(`Invalid ${ctx}.weighting: requires mode "paired_task_delta"`)
+        }
+        if (entry.min_tasks !== undefined) {
+          throw new Error(`Invalid ${ctx}.min_tasks: requires mode "paired_task_delta"`)
+        }
+      }
+      if (entry.mode !== undefined) {
+        if (!NOISE_MODES.includes(entry.mode))
+          throw new Error(`Invalid ${ctx}.mode: expected one of ${NOISE_MODES.join(', ')}`)
+        out.mode = entry.mode
+      }
+      if (entry.weighting !== undefined) {
+        if (!NOISE_WEIGHTINGS.includes(entry.weighting))
+          throw new Error(`Invalid ${ctx}.weighting: expected one of ${NOISE_WEIGHTINGS.join(', ')}`)
+        out.weighting = entry.weighting
+      }
+      if (entry.min_tasks !== undefined) {
+        if (!Number.isSafeInteger(entry.min_tasks) || entry.min_tasks < 2)
+          throw new Error(`Invalid ${ctx}.min_tasks: expected integer >= 2`)
+        out.min_tasks = entry.min_tasks
+      }
+      return out
     })
   }
 
@@ -344,40 +369,92 @@ function collectResourceSeries(runs) {
   return resources
 }
 
-function resolveMetricSeriesFromRuns(runs, metric) {
+function resolveMetricValueFromRun(r, metric) {
   if (metric === 'passRate') {
-    return summarizeNumeric(runs.map(r => (
-      r._effectiveStatus === 'pass' ? 1 : r._effectiveStatus === 'fail' ? 0 : null
-    )))
+    return r._effectiveStatus === 'pass' ? 1 : r._effectiveStatus === 'fail' ? 0 : null
   }
   if (metric === 'verdict.score') {
-    return summarizeNumeric(runs.map(r => r._effectiveScore))
+    return r._effectiveScore
   }
   if (metric.startsWith('evaluator:') && metric.endsWith('.score')) {
     const id = metric.slice('evaluator:'.length, -'.score'.length)
-    return summarizeNumeric(runs.map(r => r.evaluators?.find(e => e.id === id)?.verdict?.score))
+    return r.evaluators?.find(e => e.id === id)?.verdict?.score
   }
   if (metric.startsWith('pairwise:') && metric.endsWith('.score')) {
     const id = metric.slice('pairwise:'.length, -'.score'.length)
-    return summarizeNumeric(runs.map(r => r._pairwise?.find(p => p.id === id)?.verdict?.score))
+    return r._pairwise?.find(p => p.id === id)?.verdict?.score
   }
   if (metric.startsWith('resources.tree.usage.')) {
     const key = metric.slice('resources.tree.usage.'.length)
-    if (USAGE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.tree?.usage?.[key]))
+    if (USAGE_KEYS.includes(key)) return r.resources?.tree?.usage?.[key]
   } else if (metric.startsWith('resources.tree.')) {
     const key = metric.slice('resources.tree.'.length)
-    if (TREE_RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.tree?.[key]))
+    if (TREE_RESOURCE_KEYS.includes(key)) return r.resources?.tree?.[key]
   } else if (metric.startsWith('resources.subagents.')) {
     const key = metric.slice('resources.subagents.'.length)
-    if (SUBAGENT_RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.subagents?.[key]))
+    if (SUBAGENT_RESOURCE_KEYS.includes(key)) return r.resources?.subagents?.[key]
   } else if (metric.startsWith('resources.usage.')) {
     const key = metric.slice('resources.usage.'.length)
-    if (USAGE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.usage?.[key]))
+    if (USAGE_KEYS.includes(key)) return r.resources?.usage?.[key]
   } else if (metric.startsWith('resources.')) {
     const key = metric.slice('resources.'.length)
-    if (RESOURCE_KEYS.includes(key)) return summarizeNumeric(runs.map(r => r.resources?.[key]))
+    if (RESOURCE_KEYS.includes(key)) return r.resources?.[key]
   }
-  return summarizeNumeric([])
+  return undefined
+}
+
+function resolveMetricSeriesFromRuns(runs, metric) {
+  return summarizeNumeric(runs.map(r => resolveMetricValueFromRun(r, metric)))
+}
+
+function indexUniqueRepeats(runs) {
+  const map = new Map()
+  for (const r of runs) {
+    if (!Number.isSafeInteger(r.repeat)) return null
+    if (map.has(r.repeat)) return null
+    map.set(r.repeat, r)
+  }
+  return map.size > 0 ? map : null
+}
+
+function buildPairedTaskEntries(baseRunsByTask, treatRunsByTask, metric) {
+  const allTaskIds = new Set([...baseRunsByTask.keys(), ...treatRunsByTask.keys()])
+  const entries = []
+  for (const taskId of allTaskIds) {
+    const bRuns = baseRunsByTask.get(taskId)
+    const tRuns = treatRunsByTask.get(taskId)
+    if (!bRuns?.length || !tRuns?.length) {
+      entries.push({ taskId, unpaired: true })
+      continue
+    }
+    const bRep = indexUniqueRepeats(bRuns)
+    const tRep = indexUniqueRepeats(tRuns)
+    if (bRep && tRep) {
+      const repKeys = [...new Set([...bRep.keys(), ...tRep.keys()])].sort((a, b) => a - b)
+      const hasOverlap = repKeys.some(k => bRep.has(k) && tRep.has(k))
+      if (hasOverlap) {
+        entries.push({
+          taskId,
+          pairingLevel: 'repeat_paired',
+          pairs: repKeys.map(k => ({
+            repeat: k,
+            base: bRep.has(k) ? resolveMetricValueFromRun(bRep.get(k), metric) : undefined,
+            treat: tRep.has(k) ? resolveMetricValueFromRun(tRep.get(k), metric) : undefined
+          }))
+        })
+        continue
+      }
+      entries.push({ taskId, unpaired: true })
+      continue
+    }
+    entries.push({
+      taskId,
+      pairingLevel: 'task_mean_diff',
+      baseValues: bRuns.map(r => resolveMetricValueFromRun(r, metric)),
+      treatValues: tRuns.map(r => resolveMetricValueFromRun(r, metric))
+    })
+  }
+  return entries
 }
 
 function reliabilityUnitNote(unit, taskPassRule) {
@@ -1174,14 +1251,28 @@ export function aggregateResults(input, loadedConfig = null) {
     }
 
     for (const ng of config.noise_gates ?? []) {
-      const baseMetric = resolveMetricSeriesFromRuns(pairedBaseRuns, ng.metric)
-      const treatMetric = resolveMetricSeriesFromRuns(pairedTreatRuns, ng.metric)
-      const gateResult = evaluateNoiseGate(baseMetric, treatMetric, ng)
-      gateResult.evidence = {
-        ...gateResult.evidence,
-        pairedTasks,
-        unpairedBaselineTasks,
-        unpairedTreatmentTasks
+      const mode = ng.mode ?? 'pooled_legacy'
+      let gateResult
+      if (mode === 'paired_task_delta') {
+        const pairedTaskEntries = buildPairedTaskEntries(baseRunsByTask, treatRunsByTask, ng.metric)
+        gateResult = evaluatePairedTaskNoiseGate(pairedTaskEntries, ng)
+        gateResult.evidence = {
+          ...gateResult.evidence,
+          pairedTasks,
+          unpairedBaselineTasks,
+          unpairedTreatmentTasks
+        }
+      } else {
+        const baseMetric = resolveMetricSeriesFromRuns(pairedBaseRuns, ng.metric)
+        const treatMetric = resolveMetricSeriesFromRuns(pairedTreatRuns, ng.metric)
+        gateResult = evaluateNoiseGate(baseMetric, treatMetric, ng)
+        gateResult.evidence = {
+          ...gateResult.evidence,
+          mode: 'pooled_legacy',
+          pairedTasks,
+          unpairedBaselineTasks,
+          unpairedTreatmentTasks
+        }
       }
       if (pairedTasks === 0) {
         gateResult.verdict.explain = `No paired tasks shared between "${baselineGroup}" and "${name}" for noise gate "${ng.id}" (pairedTasks=0).`
@@ -1260,7 +1351,13 @@ export function aggregateResults(input, loadedConfig = null) {
           score: null,
           explain: `Cannot evaluate noise gate "${ng.id}" with only 1 group ("${baselineGroup}"); provide at least 2 distinct groups.`
         },
-        evidence: { metric: ng.metric, pairedTasks: 0, groupCount: 1 }
+        evidence: {
+          metric: ng.metric,
+          mode: ng.mode ?? 'pooled_legacy',
+          ...(ng.mode === 'paired_task_delta' && ng.weighting !== undefined && { weighting: ng.weighting }),
+          pairedTasks: 0,
+          groupCount: 1
+        }
       })
     }
     if (aaGates.length > 0) {

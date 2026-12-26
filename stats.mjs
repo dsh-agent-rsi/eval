@@ -253,3 +253,245 @@ export function evaluateNoiseGate(baseSummary, treatSummary, {
     }
   }
 }
+
+export const NOISE_MODES = Object.freeze(['pooled_legacy', 'paired_task_delta'])
+export const NOISE_WEIGHTINGS = Object.freeze(['task_equal', 'run_weighted'])
+
+function isFiniteNum(v) {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+function isNonFiniteNum(v) {
+  return typeof v === 'number' && !Number.isFinite(v)
+}
+
+export function evaluatePairedTaskNoiseGate(pairedTaskEntries, {
+  id,
+  metric,
+  direction,
+  multiplier = 2,
+  estimator = 'mad',
+  min_delta = 0,
+  min_repeats = 3,
+  min_tasks,
+  weighting = 'task_equal',
+  required = false
+}) {
+  const requiredMinTasks = min_tasks ?? min_repeats
+  const entries = Array.isArray(pairedTaskEntries) ? pairedTaskEntries : []
+  const excludedReasons = {
+    missing_baseline_metric: 0,
+    missing_treatment_metric: 0,
+    unpaired_task: 0,
+    non_finite_metric: 0
+  }
+  const taskDeltas = []
+  const taskWeights = []
+  const usedLevels = new Set()
+  let baselineRunsUsed = 0
+  let treatmentRunsUsed = 0
+  let baseMeansSum = 0
+  let treatMeansSum = 0
+
+  for (const entry of entries) {
+    if (!entry || entry.unpaired) {
+      excludedReasons.unpaired_task++
+      continue
+    }
+    const rawPairs = Array.isArray(entry.pairs) ? entry.pairs : null
+    if (rawPairs && entry.pairingLevel === 'repeat_paired') {
+      let sawNonFinite = false
+      let validBaseCount = 0
+      let validTreatCount = 0
+      const pairDeltas = []
+      let bSum = 0
+      let tSum = 0
+      for (const p of rawPairs) {
+        if (isNonFiniteNum(p?.base) || isNonFiniteNum(p?.treat)) sawNonFinite = true
+        if (isFiniteNum(p?.base)) validBaseCount++
+        if (isFiniteNum(p?.treat)) validTreatCount++
+        if (isFiniteNum(p?.base) && isFiniteNum(p?.treat)) {
+          pairDeltas.push(direction === 'higher' ? p.treat - p.base : p.base - p.treat)
+          bSum += p.base
+          tSum += p.treat
+        }
+      }
+      if (pairDeltas.length === 0) {
+        if (sawNonFinite) excludedReasons.non_finite_metric++
+        else if (validBaseCount === 0) excludedReasons.missing_baseline_metric++
+        else if (validTreatCount === 0) excludedReasons.missing_treatment_metric++
+        else excludedReasons.unpaired_task++
+        continue
+      }
+      const n = pairDeltas.length
+      const taskDelta = pairDeltas.reduce((a, x) => a + x, 0) / n
+      taskDeltas.push(taskDelta)
+      taskWeights.push(n)
+      usedLevels.add('repeat_paired')
+      baselineRunsUsed += n
+      treatmentRunsUsed += n
+      baseMeansSum += bSum / n
+      treatMeansSum += tSum / n
+    } else {
+      const baseRaw = Array.isArray(entry.baseValues) ? entry.baseValues : []
+      const treatRaw = Array.isArray(entry.treatValues) ? entry.treatValues : []
+      const sawNonFinite = baseRaw.some(isNonFiniteNum) || treatRaw.some(isNonFiniteNum)
+      const baseVals = baseRaw.filter(isFiniteNum)
+      const treatVals = treatRaw.filter(isFiniteNum)
+      if (baseVals.length === 0 || treatVals.length === 0) {
+        if (sawNonFinite) excludedReasons.non_finite_metric++
+        else if (baseVals.length === 0) excludedReasons.missing_baseline_metric++
+        else excludedReasons.missing_treatment_metric++
+        continue
+      }
+      const baseMean = baseVals.reduce((a, x) => a + x, 0) / baseVals.length
+      const treatMean = treatVals.reduce((a, x) => a + x, 0) / treatVals.length
+      const taskDelta = direction === 'higher' ? treatMean - baseMean : baseMean - treatMean
+      taskDeltas.push(taskDelta)
+      taskWeights.push(Math.min(baseVals.length, treatVals.length))
+      usedLevels.add('task_mean_diff')
+      baselineRunsUsed += baseVals.length
+      treatmentRunsUsed += treatVals.length
+      baseMeansSum += baseMean
+      treatMeansSum += treatMean
+    }
+  }
+
+  const includedTasks = taskDeltas.length
+  const totalCandidateTasks = entries.length
+  const excludedTasks = totalCandidateTasks - includedTasks
+  const pairingLevel = usedLevels.size === 0
+    ? null
+    : usedLevels.size === 1
+      ? [...usedLevels][0]
+      : 'mixed'
+  const denominators = {
+    totalCandidateTasks,
+    includedTasks,
+    excludedTasks,
+    baselineRunsUsed,
+    treatmentRunsUsed
+  }
+
+  const taskEqualSummary = summarizeNumeric(taskDeltas)
+  const weightSum = taskWeights.reduce((a, w) => a + w, 0)
+  const runWeightedImprovement = weightSum > 0
+    ? taskDeltas.reduce((acc, d, i) => acc + d * taskWeights[i], 0) / weightSum
+    : null
+  const baselineMean = includedTasks > 0 ? baseMeansSum / includedTasks : null
+  const treatmentMean = includedTasks > 0 ? treatMeansSum / includedTasks : null
+
+  const baseEvidence = {
+    mode: 'paired_task_delta',
+    weighting,
+    pairingLevel,
+    metric,
+    direction,
+    estimator,
+    multiplier,
+    minDelta: min_delta,
+    minRepeats: min_repeats,
+    minTasks: min_tasks ?? null,
+    requiredMinTasks,
+    baselineN: baselineRunsUsed,
+    treatmentN: treatmentRunsUsed,
+    baselineMean,
+    treatmentMean,
+    taskEqualImprovement: taskEqualSummary.mean,
+    runWeightedImprovement,
+    taskDeltaSummary: taskEqualSummary,
+    excludedReasons,
+    denominators
+  }
+
+  const effectiveMinTasks = Math.max(2, requiredMinTasks)
+  if (includedTasks < effectiveMinTasks) {
+    return {
+      id,
+      type: 'noise_gate',
+      required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: `Insufficient paired tasks for noise gate "${id}" (included=${includedTasks}, required=${effectiveMinTasks}, mode=paired_task_delta, weighting=${weighting}).`
+      },
+      evidence: {
+        ...baseEvidence,
+        rawDelta: null,
+        improvement: null,
+        noise: null,
+        threshold: null,
+        snr: null,
+        zeroDispersionWarning: false,
+        inferenceNote: `Requires at least ${effectiveMinTasks} paired task(s) with finite baseline and treatment "${metric}" observations.`
+      }
+    }
+  }
+
+  const noise = estimator === 'se'
+    ? taskEqualSummary.se
+    : estimator === 'sd'
+      ? taskEqualSummary.sd
+      : taskEqualSummary.mad
+
+  if (noise === null || !Number.isFinite(noise)) {
+    return {
+      id,
+      type: 'noise_gate',
+      required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: `Dispersion estimate unavailable for noise gate "${id}" (included=${includedTasks}, estimator=${estimator}, mode=paired_task_delta, weighting=${weighting}).`
+      },
+      evidence: {
+        ...baseEvidence,
+        rawDelta: null,
+        improvement: null,
+        noise: null,
+        threshold: null,
+        snr: null,
+        zeroDispersionWarning: false,
+        inferenceNote: `Dispersion estimator "${estimator}" could not produce a finite value from ${includedTasks} paired task(s).`
+      }
+    }
+  }
+
+  const improvement = weighting === 'run_weighted'
+    ? runWeightedImprovement
+    : taskEqualSummary.mean
+  const rawDelta = direction === 'higher' ? improvement : -improvement
+  const threshold = Math.max(min_delta, multiplier * noise)
+  const snr = noise > 0 ? improvement / noise : null
+  const passed = threshold === 0 ? improvement > 0 : improvement >= threshold
+  const zeroDispersionWarning = noise === 0
+  const inferenceNote = zeroDispersionWarning
+    ? 'Zero dispersion across task-level paired deltas (noise=0); identical deltas yield no variance estimate—confirm practical significance with min_delta and additional tasks.'
+    : weighting === 'run_weighted'
+      ? 'Point improvement is weighted by min(baselineN, treatmentN) per task; dispersion (noise) uses task-equal paired deltas to avoid pseudo-replication. Quality hard gates take precedence over resource deltas.'
+      : 'Both point improvement and dispersion (noise) use equal-weighted per-task paired deltas. Quality hard gates take precedence over resource deltas.'
+
+  const fmt = x => Number.isFinite(x) ? Number(x.toPrecision(4)) : String(x)
+  const zeroNote = zeroDispersionWarning ? ' [zero-dispersion warning]' : ''
+  const explain = passed
+    ? `${metric} improved by ${fmt(improvement)} >= threshold ${fmt(threshold)} (noise=${fmt(noise)}, ${estimator}×${multiplier}, n=${includedTasks} tasks, mode=paired_task_delta, weighting=${weighting})${zeroNote}.`
+    : `${metric} improved by ${fmt(improvement)} < threshold ${fmt(threshold)} (noise=${fmt(noise)}, ${estimator}×${multiplier}, n=${includedTasks} tasks, mode=paired_task_delta, weighting=${weighting})${zeroNote}.`
+
+  return {
+    id,
+    type: 'noise_gate',
+    required,
+    verdict: { status: passed ? 'pass' : 'fail', score: passed ? 1 : 0, explain },
+    evidence: {
+      ...baseEvidence,
+      rawDelta,
+      improvement,
+      noise,
+      threshold,
+      snr,
+      zeroDispersionWarning,
+      inferenceNote
+    }
+  }
+}
+

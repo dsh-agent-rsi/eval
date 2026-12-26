@@ -129,6 +129,8 @@ See the full [JSON v1 & spec contract](PROTOCOL.md) (or [中文协议](PROTOCOL.
 npm test
 ```
 
+`noise_gates` supports opt-in `mode: "paired_task_delta"` (`weighting: "task_equal" | "run_weighted"`, `min_tasks >= 2`) via `evaluatePairedTaskNoiseGate`, keeping `"pooled_legacy"` as the default and preserving legacy `configHash` when omitted.
+
 ## License
 
 [MIT](./LICENSE)

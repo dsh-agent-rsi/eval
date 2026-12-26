@@ -129,6 +129,8 @@ dsh-replay compare --id "$ID" --event "$CUT" --name concise --inject "Answer con
 npm test
 ```
 
+`noise_gates` 支持可选 `mode: "paired_task_delta"`（`weighting: "task_equal" | "run_weighted"`、`min_tasks >= 2`，由 `evaluatePairedTaskNoiseGate` 实现），默认保持 `"pooled_legacy"`，省略新字段时历史 `configHash` 不变。
+
 ## 许可
 
 [MIT](./LICENSE)
