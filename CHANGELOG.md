@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Single-arm vs. opponent-relative pairwise verdict separation on `aggregate` outputs: `perTask[].runs[]` now emits `singleStatus`, `singleScore`, and optional `pairwiseStatus`; `perTask[]` adds `singleBinary` and `singleTaskOutcome`; `groups[g]` adds `singleBinary`, `singleTaskBinary`, and explicit `denominators` (`configuredTasks`, `evaluatedTasks`, `decisiveTasks`, `excludedInconclusiveTasks`, `totalRuns`, `decisiveRuns`, `errorRuns`, `inconclusiveRuns`).
+- Multi-unit `reliability_gates` (`RELIABILITY_UNITS`: `"run" | "task_rule" | "task_mean"`) and separate `min_tasks` sample-size guard alongside `min_repeats`. Omitting `unit` and `min_tasks` preserves existing `configHash` values and defaults to `"run"`. Rejects `min_wilson_low` when `unit: "task_mean"`.
+- Equal-weighted task summary `groups[g].taskMean` (`configuredTaskCount`, `evaluatedTaskCount`, `decisiveTaskCount`, `missingTaskCount`, `minRepeatsPerTask`, `maxRepeatsPerTask`, `minDecisiveRepeatsPerTask`, `equalWeightedPassRate`, `passRateDispersion`, `equalWeightedStrictPassRate`, `strictPassRateDispersion`, `independenceNote`).
+- Explicit `evidence.unit`, `evidence.unitNote`, `evaluatedTasks`, `decisiveTasks`, `minRepeatsPerTask`, and `maxRepeatsPerTask` on every `reliability_gate` evaluation.
+
 ## [0.4.1] - 2026-12-24
 
 ### Added

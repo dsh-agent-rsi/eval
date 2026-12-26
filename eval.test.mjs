@@ -2275,3 +2275,170 @@ test('CLI --fail-on-error exits 2 on evaluation error while emitting full JSON',
     assert.equal(aggBaseJson.verdict.status, 'pass')
   })
 })
+
+test('Batch 1: aggregate separates single-arm status from opponent-relative pairwise rejection and emits denominators', () => {
+  const compareInput = {
+    tasks: [
+      {
+        taskId: 't1',
+        baseline: 'baseline',
+        arms: [
+          { name: 'baseline-1', group: 'baseline', repeat: 1, resultId: 'b-1', verdict: { status: 'pass', score: 1 } },
+          { name: 'cand-1', group: 'cand', repeat: 1, resultId: 'c-1', verdict: { status: 'pass', score: 1 } }
+        ],
+        comparisons: [
+          {
+            name: 'cand-1',
+            singleVerdict: { status: 'pass', score: 1 },
+            pairwiseVerdict: { status: 'fail', score: 0 },
+            admissionVerdict: { status: 'fail', score: 0 },
+            pairwise: [{ id: 'blind-judge', type: 'external', required: true, verdict: { status: 'fail', score: 0 } }]
+          }
+        ]
+      }
+    ]
+  }
+  const agg = aggregateResults(compareInput, loadAggregateConfig({ version: 1 }))
+  const baseGroup = agg.groups.baseline
+  const candGroup = agg.groups.cand
+
+  // Admission-effective status keeps v0.4.1 behavior (cand rejected by pairwise judge).
+  assert.equal(baseGroup.binary.passRate, 1)
+  assert.equal(candGroup.binary.passRate, 0)
+  // Opponent-independent single-arm status stays 100% for both arms.
+  assert.equal(baseGroup.singleBinary.passRate, 1)
+  assert.equal(candGroup.singleBinary.passRate, 1)
+  assert.equal(candGroup.singleTaskBinary.passRate, 1)
+  assert.equal(candGroup.perTask[0].runs[0].status, 'fail')
+  assert.equal(candGroup.perTask[0].runs[0].singleStatus, 'pass')
+  assert.equal(candGroup.perTask[0].runs[0].pairwiseStatus, 'fail')
+  assert.deepEqual(candGroup.denominators, {
+    configuredTasks: 1,
+    evaluatedTasks: 1,
+    decisiveTasks: 1,
+    excludedInconclusiveTasks: 0,
+    totalRuns: 1,
+    decisiveRuns: 1,
+    errorRuns: 0,
+    inconclusiveRuns: 0
+  })
+})
+
+test('Batch 3: reliability_gates support run, task_rule, and task_mean units with min_tasks and configHash stability', () => {
+  // 1. configHash stability when unit and min_tasks are omitted
+  const cfgOmitted = loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'floor', min_wilson_low: 0.85, required: true }]
+  })
+  assert.equal(Object.hasOwn(cfgOmitted.config.reliability_gates[0], 'unit'), false)
+  assert.equal(Object.hasOwn(cfgOmitted.config.reliability_gates[0], 'min_tasks'), false)
+
+  // Reject min_wilson_low with unit: 'task_mean'
+  assert.throws(
+    () => loadAggregateConfig({
+      version: 1,
+      reliability_gates: [{ id: 'bad', unit: 'task_mean', min_wilson_low: 0.8 }]
+    }),
+    /task_mean/i
+  )
+
+  const makeTasks = (taskSpec, repeats) => taskSpec.map((passCount, i) => {
+    const taskId = `t${i + 1}`
+    const arms = []
+    for (let r = 1; r <= repeats; r++) {
+      const ok = r <= passCount
+      arms.push({
+        name: `cand-${r}`,
+        group: 'cand',
+        repeat: r,
+        resultId: `${taskId}-c-${r}`,
+        verdict: { status: ok ? 'pass' : 'fail', score: ok ? 1 : 0 },
+        evaluators: [],
+        resources: {}
+      })
+    }
+    return { taskId, arms }
+  })
+
+  // 2. Fixed 9/10 tasks always pass (wilson-probe Case 1):
+  //    unit='run' flips fail -> pass between R=19 and R=20 at threshold 0.85,
+  //    while unit='task_rule' keeps wilson95.low ≈ 0.59585 (fail) across R=1,19,20,100.
+  const cfgRun = loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'floor', unit: 'run', min_wilson_low: 0.85, required: true }]
+  })
+  const cfgTask = loadAggregateConfig({
+    version: 1,
+    task_pass_rule: 'all',
+    reliability_gates: [{ id: 'floor', unit: 'task_rule', min_wilson_low: 0.85, required: true }]
+  })
+  for (const [R, expectedRunStatus] of [[19, 'fail'], [20, 'pass']]) {
+    const tasks = makeTasks([R, R, R, R, R, R, R, R, R, 0], R)
+    const aggRun = aggregateResults({ tasks }, cfgRun)
+    const aggTask = aggregateResults({ tasks }, cfgTask)
+    assert.equal(aggRun.verdict.status, expectedRunStatus)
+    assert.equal(aggRun.groups.cand.binary.wilson95.low < 0.85, R === 19)
+    assert.equal(aggTask.verdict.status, 'fail')
+    assert.ok(Math.abs(aggTask.groups.cand.taskBinary.wilson95.low - 0.59585) < 0.0005)
+    assert.equal(aggTask.groups.cand.taskMean.equalWeightedPassRate, 0.9)
+  }
+  for (const R of [1, 100]) {
+    const aggTask = aggregateResults({ tasks: makeTasks([R, R, R, R, R, R, R, R, R, 0], R) }, cfgTask)
+    assert.equal(aggTask.verdict.status, 'fail')
+    assert.ok(Math.abs(aggTask.groups.cand.taskBinary.wilson95.low - 0.59585) < 0.0005)
+  }
+
+  // 3. Rotating 10 tasks each passing 18/20 (wilson-probe Case 2):
+  const rotatingTasks = makeTasks(Array(10).fill(18), 20)
+  for (const [rule, expectedTaskPass] of [['all', 0], ['majority', 1], ['any', 1]]) {
+    const cfg = loadAggregateConfig({ version: 1, task_pass_rule: rule })
+    const agg = aggregateResults({ tasks: rotatingTasks }, cfg)
+    assert.equal(agg.groups.cand.binary.passRate, 0.9)
+    assert.equal(agg.groups.cand.taskBinary.passRate, expectedTaskPass)
+    assert.ok(Math.abs(agg.groups.cand.taskMean.equalWeightedPassRate - 0.9) < 1e-12)
+    assert.ok(agg.groups.cand.taskMean.passRateDispersion.sd < 1e-12)
+    assert.ok(agg.groups.cand.taskMean.passRateDispersion.se < 1e-12)
+  }
+
+  // 4. min_tasks returns inconclusive when evaluatedTasks or decisiveTasks < min_tasks
+  const cfgMinTasks = loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'tm', unit: 'task_mean', min_tasks: 5, min_repeats: 2, min_pass_rate: 0.8, required: true }]
+  })
+  const aggSmall = aggregateResults({ tasks: makeTasks([2, 2, 2], 2) }, cfgMinTasks)
+  assert.equal(aggSmall.verdict.status, 'inconclusive')
+  assert.match(aggSmall.verdict.explain, /tm/i)
+
+  const cfgMinRepeats = loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'tm', unit: 'task_mean', min_tasks: 2, min_repeats: 3, min_pass_rate: 0.8, required: true }]
+  })
+  const aggFewReps = aggregateResults({ tasks: makeTasks([2, 2], 2) }, cfgMinRepeats)
+  assert.equal(aggFewReps.verdict.status, 'inconclusive')
+  assert.match(aggFewReps.verdict.explain, /tm/i)
+
+  // Verify evidence.unit and detailed explanations on treatment comparisons
+  const cmpTasks = makeTasks([2, 2, 2], 2).map(t => ({
+    ...t,
+    arms: [
+      { name: 'base-1', group: 'base', repeat: 1, resultId: `${t.taskId}-b-1`, verdict: { status: 'pass', score: 1 }, evaluators: [], resources: {} },
+      { name: 'base-2', group: 'base', repeat: 2, resultId: `${t.taskId}-b-2`, verdict: { status: 'pass', score: 1 }, evaluators: [], resources: {} },
+      ...t.arms
+    ]
+  }))
+  const cmpSmall = aggregateResults({ tasks: cmpTasks, baseline: 'base' }, cfgMinTasks)
+  assert.equal(cmpSmall.comparisons[0].gates[0].verdict.status, 'inconclusive')
+  assert.match(cmpSmall.comparisons[0].gates[0].verdict.explain, /min_tasks/i)
+  const cmpFewReps = aggregateResults({ tasks: cmpTasks, baseline: 'base' }, cfgMinRepeats)
+  assert.equal(cmpFewReps.comparisons[0].gates[0].verdict.status, 'inconclusive')
+  assert.match(cmpFewReps.comparisons[0].gates[0].verdict.explain, /minRepeatsPerTask/i)
+
+  const cmpAgg = aggregateResults({ tasks: cmpTasks, baseline: 'base' }, loadAggregateConfig({
+    version: 1,
+    reliability_gates: [{ id: 'tm', unit: 'task_mean', min_tasks: 3, min_repeats: 2, min_pass_rate: 0.9, required: true }]
+  }))
+  assert.equal(cmpAgg.comparisons[0].gates[0].evidence.unit, 'task_mean')
+  assert.equal(cmpAgg.comparisons[0].gates[0].verdict.status, 'pass')
+})
+
+

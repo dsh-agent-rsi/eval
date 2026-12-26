@@ -33,6 +33,7 @@ export {
   TASK_PASS_RULES,
   NOISE_ESTIMATORS,
   NOISE_DIRECTIONS,
+  RELIABILITY_UNITS,
   validateAggregateConfig,
   loadAggregateConfig,
   aggregateResults

@@ -9,6 +9,7 @@ import { evaluateNoiseGate, exactOneSidedMcNemar, summarizeBinary, summarizeNume
 export const TASK_PASS_RULES = Object.freeze(['all', 'majority', 'any'])
 export const NOISE_ESTIMATORS = Object.freeze(['mad', 'sd', 'se'])
 export const NOISE_DIRECTIONS = Object.freeze(['higher', 'lower'])
+export const RELIABILITY_UNITS = Object.freeze(['run', 'task_rule', 'task_mean'])
 
 const TOP_KEYS = new Set([
   'version', 'baseline', 'task_pass_rule', 'mcnemar', 'regression_gate',
@@ -18,7 +19,7 @@ const TOP_KEYS = new Set([
 const MCNEMAR_KEYS = new Set(['alpha', 'required'])
 const REGRESSION_GATE_KEYS = new Set(['max_rate', 'max_strict_rate', 'max_count', 'max_non_pass_from_pass', 'require_complete_pairs', 'required'])
 const NOISE_KEYS = new Set(['id', 'metric', 'direction', 'multiplier', 'estimator', 'min_delta', 'min_repeats', 'required'])
-const RELIABILITY_KEYS = new Set(['id', 'min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_errors', 'max_inconclusive_rate', 'require_no_flaky', 'min_repeats', 'required'])
+const RELIABILITY_KEYS = new Set(['id', 'unit', 'min_tasks', 'min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_errors', 'max_inconclusive_rate', 'require_no_flaky', 'min_repeats', 'required'])
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
 const RESOURCE_KEYS = ['steps', 'modelCalls', 'toolCalls', 'toolErrors', 'durationMs']
@@ -164,6 +165,18 @@ export function validateAggregateConfig(raw) {
       checkAllowedKeys(entry, RELIABILITY_KEYS, ctx)
       const id = assertId(entry.id, seenIds, ctx)
       const out = { id }
+      if (entry.unit !== undefined) {
+        if (!RELIABILITY_UNITS.includes(entry.unit)) {
+          throw new Error(`Invalid ${ctx}.unit: expected one of ${RELIABILITY_UNITS.join(', ')}`)
+        }
+        out.unit = entry.unit
+      }
+      if (entry.min_tasks !== undefined) {
+        if (!Number.isSafeInteger(entry.min_tasks) || entry.min_tasks < 1) {
+          throw new Error(`Invalid ${ctx}.min_tasks: expected integer >= 1`)
+        }
+        out.min_tasks = entry.min_tasks
+      }
       let ruleCount = 0
       for (const field of ['min_pass_rate', 'min_strict_pass_rate', 'min_wilson_low', 'max_inconclusive_rate']) {
         if (entry[field] !== undefined) {
@@ -172,6 +185,9 @@ export function validateAggregateConfig(raw) {
           out[field] = entry[field]
           ruleCount++
         }
+      }
+      if (out.unit === 'task_mean' && out.min_wilson_low !== undefined) {
+        throw new Error(`Invalid ${ctx}.min_wilson_low: min_wilson_low is not supported when unit is "task_mean"`)
       }
       if (entry.max_errors !== undefined) {
         if (!Number.isSafeInteger(entry.max_errors) || entry.max_errors < 0)
@@ -364,9 +380,83 @@ function resolveMetricSeriesFromRuns(runs, metric) {
   return summarizeNumeric([])
 }
 
-function evaluateReliabilityGate(groupSummary, gate) {
+function reliabilityUnitNote(unit, taskPassRule) {
+  if (unit === 'task_rule') {
+    return `Evaluated across distinct taskIds using task_pass_rule="${taskPassRule ?? 'all'}"; each task receives equal binary weight.`
+  }
+  if (unit === 'task_mean') {
+    return 'Equal-weighted mean of per-task pass rates across distinct taskIds; immune to unequal repeat counts.'
+  }
+  return 'Pooled across all task x repeat runs; reflects within-set repeat volume as well as task count.'
+}
+
+function evaluateReliabilityGate(groupSummary, gate, { configuredTaskCount = null, taskPassRule = 'all' } = {}) {
+  const unit = gate.unit ?? 'run'
+  const unitNote = reliabilityUnitNote(unit, taskPassRule)
   const b = groupSummary.binary
+  const tb = groupSummary.taskBinary ?? {}
+  const tm = groupSummary.taskMean ?? null
+  const perTask = Array.isArray(groupSummary.perTask) ? groupSummary.perTask : []
   const flakyTasks = groupSummary.flakyTasks ?? 0
+  const evaluatedTasks = groupSummary.taskCount ?? perTask.length
+  const minRepeatsPerTask = tm?.minRepeatsPerTask ?? (perTask.length > 0 ? Math.min(...perTask.map(t => t.binary?.total ?? 0)) : 0)
+  const maxRepeatsPerTask = tm?.maxRepeatsPerTask ?? (perTask.length > 0 ? Math.max(...perTask.map(t => t.binary?.total ?? 0)) : 0)
+  const minDecisiveRepeatsPerTask = tm?.minDecisiveRepeatsPerTask ?? (perTask.length > 0 ? Math.min(...perTask.map(t => t.binary?.decisive ?? 0)) : 0)
+  const decisiveTasks = unit === 'task_rule'
+    ? (tb.decisive ?? 0)
+    : (tm?.decisiveTaskCount ?? perTask.filter(t => (t.binary?.decisive ?? 0) > 0).length)
+
+  const taskInconclusiveRates = perTask
+    .map(t => (t.binary?.total > 0 ? ((t.binary.inconclusive ?? 0) + (t.binary.skipped ?? 0)) / t.binary.total : null))
+    .filter(v => v !== null)
+  const taskMeanIncRate = taskInconclusiveRates.length > 0
+    ? taskInconclusiveRates.reduce((acc, v) => acc + v, 0) / taskInconclusiveRates.length
+    : null
+
+  const runIncCount = (b.inconclusive ?? 0) + (b.skipped ?? 0)
+  const taskRuleIncCount = (tb.inconclusive ?? 0) + (tb.skipped ?? 0)
+
+  const uTotal = unit === 'run' ? b.total : (unit === 'task_rule' ? (tb.total ?? 0) : evaluatedTasks)
+  const uPass = unit === 'run' ? b.pass : (unit === 'task_rule' ? (tb.pass ?? 0) : null)
+  const uFail = unit === 'run' ? b.fail : (unit === 'task_rule' ? (tb.fail ?? 0) : null)
+  const uInc = unit === 'run' ? (b.inconclusive ?? 0) : (unit === 'task_rule' ? (tb.inconclusive ?? 0) : null)
+  const uSkip = unit === 'run' ? (b.skipped ?? 0) : (unit === 'task_rule' ? (tb.skipped ?? 0) : null)
+  const uDecisive = unit === 'run' ? b.decisive : (unit === 'task_rule' ? (tb.decisive ?? 0) : decisiveTasks)
+  const uPassRate = unit === 'run' ? b.passRate : (unit === 'task_rule' ? (tb.passRate ?? null) : (tm?.equalWeightedPassRate ?? null))
+  const uStrictPassRate = unit === 'run' ? b.strictPassRate : (unit === 'task_rule' ? (tb.strictPassRate ?? null) : (tm?.equalWeightedStrictPassRate ?? null))
+  const uWilson95 = unit === 'run' ? b.wilson95 : (unit === 'task_rule' ? (tb.wilson95 ?? null) : null)
+  const uIncRate = unit === 'run'
+    ? (b.total > 0 ? runIncCount / b.total : null)
+    : (unit === 'task_rule' ? ((tb.total ?? 0) > 0 ? taskRuleIncCount / tb.total : null) : taskMeanIncRate)
+  const uFlaky = unit === 'run' ? b.flaky : flakyTasks > 0
+
+  const evidence = {
+    unit,
+    unitNote,
+    ...(configuredTaskCount !== null && { configuredTasks: configuredTaskCount }),
+    evaluatedTasks,
+    decisiveTasks,
+    minRepeatsPerTask,
+    maxRepeatsPerTask,
+    total: uTotal,
+    pass: uPass,
+    fail: uFail,
+    error: b.error ?? 0,
+    inconclusive: uInc,
+    skipped: uSkip,
+    inconclusiveRate: uIncRate,
+    decisive: uDecisive,
+    passRate: uPassRate,
+    strictPassRate: uStrictPassRate,
+    wilson95: uWilson95,
+    flaky: uFlaky,
+    flakyTasks,
+    ...(unit === 'task_mean' && tm && {
+      passRateDispersion: tm.passRateDispersion,
+      strictPassRateDispersion: tm.strictPassRateDispersion
+    })
+  }
+
   if (gate.max_errors !== undefined && (b.error ?? 0) > gate.max_errors) {
     return {
       id: gate.id,
@@ -377,45 +467,30 @@ function evaluateReliabilityGate(groupSummary, gate) {
         score: null,
         explain: `Reliability errored: ${b.error} evaluation error(s) > max_errors ${gate.max_errors}.`
       },
-      evidence: {
-        total: b.total,
-        pass: b.pass,
-        fail: b.fail,
-        error: b.error,
-        inconclusive: b.inconclusive,
-        skipped: b.skipped,
-        decisive: b.decisive,
-        passRate: b.passRate,
-        strictPassRate: b.strictPassRate,
-        wilson95: b.wilson95,
-        flaky: b.flaky,
-        flakyTasks
-      }
+      evidence
     }
   }
+
   const needsDecisive =
     gate.min_pass_rate !== undefined ||
     gate.min_wilson_low !== undefined ||
     gate.require_no_flaky !== undefined
-  const inconclusiveCount = (b.inconclusive ?? 0) + (b.skipped ?? 0)
-  const inconclusiveRate = b.total > 0 ? inconclusiveCount / b.total : null
-  const evidence = {
-    total: b.total,
-    pass: b.pass,
-    fail: b.fail,
-    error: b.error ?? 0,
-    inconclusive: b.inconclusive ?? 0,
-    skipped: b.skipped ?? 0,
-    inconclusiveRate,
-    decisive: b.decisive,
-    passRate: b.passRate,
-    strictPassRate: b.strictPassRate,
-    wilson95: b.wilson95,
-    flaky: b.flaky,
-    flakyTasks
+
+  if (gate.min_tasks !== undefined && evaluatedTasks < gate.min_tasks) {
+    return {
+      id: gate.id,
+      type: 'reliability_gate',
+      required: gate.required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: `Insufficient evaluated tasks for "${gate.id}" (${evaluatedTasks} < min_tasks ${gate.min_tasks}).`
+      },
+      evidence
+    }
   }
 
-  if (b.total < gate.min_repeats) {
+  if (unit === 'run' && b.total < gate.min_repeats) {
     return {
       id: gate.id,
       type: 'reliability_gate',
@@ -428,28 +503,7 @@ function evaluateReliabilityGate(groupSummary, gate) {
       evidence
     }
   }
-
-  const reasons = []
-  if (gate.min_strict_pass_rate !== undefined && (b.strictPassRate === null || b.strictPassRate < gate.min_strict_pass_rate)) {
-    reasons.push(`strictPassRate ${b.strictPassRate === null ? 'N/A' : b.strictPassRate.toFixed(3)} < ${gate.min_strict_pass_rate}`)
-  }
-  if (gate.max_inconclusive_rate !== undefined && (inconclusiveRate === null || inconclusiveRate > gate.max_inconclusive_rate)) {
-    reasons.push(`inconclusiveRate ${inconclusiveRate === null ? 'N/A' : inconclusiveRate.toFixed(3)} > ${gate.max_inconclusive_rate}`)
-  }
-  if (needsDecisive && b.decisive < gate.min_repeats) {
-    if (reasons.length > 0) {
-      return {
-        id: gate.id,
-        type: 'reliability_gate',
-        required: gate.required,
-        verdict: {
-          status: 'fail',
-          score: b.strictPassRate ?? b.passRate,
-          explain: `Reliability failed: ${reasons.join('; ')}.`
-        },
-        evidence
-      }
-    }
+  if (unit !== 'run' && minRepeatsPerTask < gate.min_repeats) {
     return {
       id: gate.id,
       type: 'reliability_gate',
@@ -457,31 +511,81 @@ function evaluateReliabilityGate(groupSummary, gate) {
       verdict: {
         status: 'inconclusive',
         score: null,
-        explain: `Insufficient decisive repeats for "${gate.id}" (${b.decisive} < min_repeats ${gate.min_repeats}).`
+        explain: `Insufficient repeats per task for "${gate.id}" (minRepeatsPerTask=${minRepeatsPerTask} < min_repeats ${gate.min_repeats}).`
       },
       evidence
     }
   }
-  if (gate.min_pass_rate !== undefined && b.passRate < gate.min_pass_rate) {
-    reasons.push(`passRate ${b.passRate.toFixed(3)} < ${gate.min_pass_rate}`)
+
+  const reasons = []
+  if (gate.min_strict_pass_rate !== undefined && (uStrictPassRate === null || uStrictPassRate < gate.min_strict_pass_rate)) {
+    reasons.push(`strictPassRate ${uStrictPassRate === null ? 'N/A' : uStrictPassRate.toFixed(3)} < ${gate.min_strict_pass_rate}`)
   }
-  if (gate.min_wilson_low !== undefined && (b.wilson95?.low ?? 0) < gate.min_wilson_low) {
-    reasons.push(`wilson95.low ${(b.wilson95?.low ?? 0).toFixed(3)} < ${gate.min_wilson_low}`)
+  if (gate.max_inconclusive_rate !== undefined && (uIncRate === null || uIncRate > gate.max_inconclusive_rate)) {
+    reasons.push(`inconclusiveRate ${uIncRate === null ? 'N/A' : uIncRate.toFixed(3)} > ${gate.max_inconclusive_rate}`)
   }
-  if (gate.require_no_flaky === true && b.flaky) {
-    reasons.push(`flaky (${flakyTasks}/${groupSummary.taskCount} task(s) had inconsistent repeats)`)
+
+  const insufficientDecisiveTasks = needsDecisive && gate.min_tasks !== undefined && decisiveTasks < gate.min_tasks
+  const insufficientDecisiveRepeats = needsDecisive && (
+    unit === 'run'
+      ? b.decisive < gate.min_repeats
+      : minDecisiveRepeatsPerTask < gate.min_repeats
+  )
+  if (insufficientDecisiveTasks || insufficientDecisiveRepeats) {
+    if (reasons.length > 0) {
+      return {
+        id: gate.id,
+        type: 'reliability_gate',
+        required: gate.required,
+        verdict: {
+          status: 'fail',
+          score: uStrictPassRate ?? uPassRate,
+          explain: `Reliability failed: ${reasons.join('; ')}.`
+        },
+        evidence
+      }
+    }
+    const detail = insufficientDecisiveTasks
+      ? `Insufficient decisive tasks for "${gate.id}" (${decisiveTasks} < min_tasks ${gate.min_tasks}).`
+      : (unit === 'run'
+          ? `Insufficient decisive repeats for "${gate.id}" (${b.decisive} < min_repeats ${gate.min_repeats}).`
+          : `Insufficient decisive repeats per task for "${gate.id}" (minDecisiveRepeatsPerTask=${minDecisiveRepeatsPerTask} < min_repeats ${gate.min_repeats}).`)
+    return {
+      id: gate.id,
+      type: 'reliability_gate',
+      required: gate.required,
+      verdict: {
+        status: 'inconclusive',
+        score: null,
+        explain: detail
+      },
+      evidence
+    }
+  }
+
+  if (gate.min_pass_rate !== undefined && (uPassRate === null || uPassRate < gate.min_pass_rate)) {
+    reasons.push(`passRate ${uPassRate === null ? 'N/A' : uPassRate.toFixed(3)} < ${gate.min_pass_rate}`)
+  }
+  if (gate.min_wilson_low !== undefined && (uWilson95?.low ?? 0) < gate.min_wilson_low) {
+    reasons.push(`wilson95.low ${(uWilson95?.low ?? 0).toFixed(3)} < ${gate.min_wilson_low}`)
+  }
+  if (gate.require_no_flaky === true && uFlaky) {
+    reasons.push(`flaky (${flakyTasks}/${evaluatedTasks} task(s) had inconsistent repeats)`)
   }
   const passed = reasons.length === 0
+  const passSummary = unit === 'task_mean'
+    ? `equalWeightedPassRate=${uPassRate === null ? 'N/A' : uPassRate.toFixed(3)}, strictPassRate=${uStrictPassRate === null ? 'N/A' : uStrictPassRate.toFixed(3)}`
+    : `${uPass}/${uTotal} passed, strictPassRate=${uStrictPassRate === null ? 'N/A' : uStrictPassRate.toFixed(3)}, wilson95.low=${(uWilson95?.low ?? 0).toFixed(3)}`
   return {
     id: gate.id,
     type: 'reliability_gate',
     required: gate.required,
     verdict: {
       status: passed ? 'pass' : 'fail',
-      score: b.passRate ?? b.strictPassRate,
+      score: uPassRate ?? uStrictPassRate,
       explain: passed
-        ? `Reliability satisfied (${b.pass}/${b.total} passed, strictPassRate=${b.strictPassRate === null ? 'N/A' : b.strictPassRate.toFixed(3)}, wilson95.low=${(b.wilson95?.low ?? 0).toFixed(3)}).`
-        : `Reliability failed: ${reasons.join('; ')}.`
+        ? `Reliability satisfied [${unit}] (${passSummary}).`
+        : `Reliability failed [${unit}]: ${reasons.join('; ')}.`
     },
     evidence
   }
@@ -796,14 +900,29 @@ function collectFailedEvaluatorIds(run) {
 }
 
 function attachEffectiveVerdict(arm, comp, isBaseline) {
+  const singleStatus = arm.verdict?.status ?? 'inconclusive'
+  const singleScore = (typeof arm.verdict?.score === 'number' && Number.isFinite(arm.verdict.score))
+    ? arm.verdict.score
+    : null
+  const pairwiseStatus = isBaseline
+    ? null
+    : (comp?.pairwiseVerdict?.status ?? null)
   const effectiveStatus = isBaseline
-    ? (arm.verdict?.status ?? 'inconclusive')
-    : (comp?.admissionVerdict?.status ?? arm.admissionVerdict?.status ?? arm.verdict?.status ?? 'inconclusive')
+    ? singleStatus
+    : (comp?.admissionVerdict?.status ?? arm.admissionVerdict?.status ?? singleStatus)
   const effectiveScore = isBaseline
     ? arm.verdict?.score
     : (comp?.admissionVerdict?.score ?? arm.admissionVerdict?.score ?? arm.verdict?.score)
   const pairwise = isBaseline ? [] : (comp?.pairwise ?? arm.pairwise ?? [])
-  return { ...arm, _effectiveStatus: effectiveStatus, _effectiveScore: effectiveScore, _pairwise: pairwise }
+  return {
+    ...arm,
+    _effectiveStatus: effectiveStatus,
+    _effectiveScore: effectiveScore,
+    _singleStatus: singleStatus,
+    _singleScore: singleScore,
+    _pairwiseStatus: pairwiseStatus,
+    _pairwise: pairwise
+  }
 }
 
 export function aggregateResults(input, loadedConfig = null) {
@@ -875,14 +994,21 @@ export function aggregateResults(input, loadedConfig = null) {
           ...(r.repeat !== undefined && { repeat: r.repeat }),
           status: r._effectiveStatus,
           score: typeof r._effectiveScore === 'number' && Number.isFinite(r._effectiveScore) ? r._effectiveScore : null,
+          singleStatus: r._singleStatus,
+          singleScore: r._singleScore,
+          ...(r._pairwiseStatus !== null && { pairwiseStatus: r._pairwiseStatus }),
           failedEvaluators
         }
       })
+      const singleBinary = summarizeBinary(runs.map(r => r._singleStatus))
+      const singleTaskOutcome = resolveTaskOutcome(singleBinary, taskPassRule)
       perTask.push({
         taskId: t.taskId,
         repeatCount: runs.length,
         binary,
+        singleBinary,
         taskOutcome: resolveTaskOutcome(binary, taskPassRule),
+        singleTaskOutcome,
         failedEvaluators: [...taskFailedSet].sort(),
         runs: runIndex,
         scores: collectScoreSeries(runs),
@@ -895,13 +1021,46 @@ export function aggregateResults(input, loadedConfig = null) {
     // Group-level flakiness reflects inconsistent repeats within at least one task,
     // never cross-task difficulty differences between deterministic tasks.
     groupBinary.flaky = flakyTasks > 0
+    const groupSingleBinary = summarizeBinary(allRuns.map(r => r._singleStatus))
+    groupSingleBinary.flaky = perTask.filter(t => t.singleBinary.flaky).length > 0
+    const groupTaskBinary = summarizeBinary(perTask.map(t => t.taskOutcome))
+    const groupSingleTaskBinary = summarizeBinary(perTask.map(t => t.singleTaskOutcome))
+    const passRateDispersion = summarizeNumeric(perTask.map(t => t.binary.passRate))
+    const strictPassRateDispersion = summarizeNumeric(perTask.map(t => t.binary.strictPassRate))
+    const taskMean = {
+      configuredTaskCount: tasks.length,
+      evaluatedTaskCount: perTask.length,
+      decisiveTaskCount: perTask.filter(t => t.binary.decisive > 0).length,
+      missingTaskCount: tasks.length - perTask.length,
+      minRepeatsPerTask: perTask.length > 0 ? Math.min(...perTask.map(t => t.binary.total)) : 0,
+      maxRepeatsPerTask: perTask.length > 0 ? Math.max(...perTask.map(t => t.binary.total)) : 0,
+      minDecisiveRepeatsPerTask: perTask.length > 0 ? Math.min(...perTask.map(t => t.binary.decisive)) : 0,
+      equalWeightedPassRate: passRateDispersion.mean,
+      passRateDispersion,
+      equalWeightedStrictPassRate: strictPassRateDispersion.mean,
+      strictPassRateDispersion,
+      independenceNote: 'Task-level summaries treat distinct taskIds as the primary unit; distributional independence across tasks depends on benchmark design.'
+    }
     groups[group] = {
       name: group,
       taskCount: perTask.length,
       repeatCount: allRuns.length,
       flakyTasks,
       binary: groupBinary,
-      taskBinary: summarizeBinary(perTask.map(t => t.taskOutcome)),
+      singleBinary: groupSingleBinary,
+      taskBinary: groupTaskBinary,
+      singleTaskBinary: groupSingleTaskBinary,
+      taskMean,
+      denominators: {
+        configuredTasks: tasks.length,
+        evaluatedTasks: perTask.length,
+        decisiveTasks: groupTaskBinary.decisive,
+        excludedInconclusiveTasks: perTask.length - groupTaskBinary.decisive,
+        totalRuns: groupBinary.total,
+        decisiveRuns: groupBinary.decisive,
+        errorRuns: groupBinary.error ?? 0,
+        inconclusiveRuns: (groupBinary.inconclusive ?? 0) + (groupBinary.skipped ?? 0)
+      },
       scores: collectScoreSeries(allRuns),
       resources: collectResourceSeries(allRuns),
       perTask
@@ -1031,7 +1190,7 @@ export function aggregateResults(input, loadedConfig = null) {
     }
 
     for (const rg of config.reliability_gates ?? []) {
-      gates.push(evaluateReliabilityGate(treatSummary, rg))
+      gates.push(evaluateReliabilityGate(treatSummary, rg, { configuredTaskCount: tasks.length, taskPassRule }))
     }
 
     let verdict
@@ -1064,7 +1223,7 @@ export function aggregateResults(input, loadedConfig = null) {
   let verdict
   if (comparisons.length === 0) {
     // Pure A/A single-group summary; never silently drop configured comparison gates
-    const aaGates = (config.reliability_gates ?? []).map(rg => evaluateReliabilityGate(baseSummary, rg))
+    const aaGates = (config.reliability_gates ?? []).map(rg => evaluateReliabilityGate(baseSummary, rg, { configuredTaskCount: tasks.length, taskPassRule }))
     if (config.mcnemar) {
       aaGates.push({
         id: 'mcnemar',
