@@ -1,6 +1,6 @@
 {
   "name": "@dsh-agent-rsi/eval",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Evaluate and compare DeepSeek Harness replay runs with declarative specs and structured verdicts.",
   "type": "module",
   "main": "./index.mjs",
